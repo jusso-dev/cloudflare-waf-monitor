@@ -2,9 +2,18 @@
 
 Self-hosted monitoring for Cloudflare WAF and firewall activity. It finds your zones automatically, shows what is being blocked and challenged, and sends you an alert when something looks wrong.
 
-It runs in Docker Compose and is made of [lablabs/cloudflare-exporter](https://github.com/lablabs/cloudflare-exporter), Prometheus, Alertmanager and Grafana. The dashboard and alert rules load on first start, with nothing to import by hand.
+There are two versions. Use either one, or both:
 
-> **Zones on Cloudflare's Free plan are not monitored.** The exporter only collects WAF events from zones on Pro or higher. See [Free and paid plans](#free-and-paid-plans) before you install.
+| | Docker stack (this page) | [Report Worker](worker/README.md) |
+| --- | --- | --- |
+| Runs on | Your own machine, in Docker Compose | Cloudflare Workers, with no server |
+| Gives you | A live dashboard, and alerts within minutes | A simple daily report by email |
+| Free plan zones | No | Yes |
+| Source IP addresses | No | Yes |
+
+The Docker stack is made of [lablabs/cloudflare-exporter](https://github.com/lablabs/cloudflare-exporter), Prometheus, Alertmanager and Grafana. The dashboard and alert rules load on first start, with nothing to import by hand.
+
+> **The Docker stack does not monitor zones on Cloudflare's Free plan.** The exporter only collects WAF events from zones on Pro or higher. See [Free and paid plans](#free-and-paid-plans) before you install.
 
 ## Quickstart
 
@@ -71,7 +80,7 @@ The exporter uses only the second dataset, one zone at a time. That means:
 - **Pro, Business and Enterprise zones** work fully. You do not need an Enterprise account.
 - **Free zones are skipped completely**, including their traffic figures. The exporter's `FREE_TIER` option does not help. It turns off zone metrics altogether, so this stack keeps it set to `false`.
 
-For a Free zone, use [Security Events](https://developers.cloudflare.com/waf/analytics/security-events/) in the Cloudflare dashboard. Automating it would need a different collector that reads `firewallEventsAdaptive`, which this project does not include.
+For Free zones, use the [report Worker](worker/README.md). It reads `firewallEventsAdaptive`, so it covers every plan, but it sends a daily report rather than alerts. You can also look at [Security Events](https://developers.cloudflare.com/waf/analytics/security-events/) in the Cloudflare dashboard.
 
 If you have a mix of plans, your paid zones are monitored and your Free zones are ignored. If every zone is on the Free plan, the `CloudflareNoZoneData` alert will fire, because there is nothing to monitor.
 
@@ -89,7 +98,7 @@ Every `cloudflare_zone_` metric below needs Pro or higher.
 
 ### What it cannot show
 
-- **Source IP addresses.** The exporter does not collect them. The dashboard links to Security Events, which does.
+- **Source IP addresses.** The exporter does not collect them. The report Worker does, and the dashboard links to Security Events, which also shows them.
 - **Networks (ASNs) for blocked requests.** The network panel covers all traffic, not only blocks.
 - **Bot scores.** There is no bot score metric. Bot Fight Mode and Bot Management actions do appear, as the `botFight` and `botManagement` services.
 - **Some rule names.** Names are looked up for custom and managed rules only. Rate limiting, Bot Fight Mode and similar products appear as `unnamed`, with the service shown beside them.

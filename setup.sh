@@ -147,7 +147,7 @@ check_cloudflare() {
   info "Zones this token can see:"
   awk -F '\t' -v id="$FREE_PLAN_ID" '{ printf "     %-40s %-18s %s\n", $1, $3, ($2 == id ? "NOT monitored" : "monitored") }' <<<"$zones"
   if [ "$free" -gt 0 ]; then
-    warn "$free of $total zones are on the Free plan. The exporter cannot collect WAF events for Free zones. See 'Free and paid plans' in README.md."
+    warn "$free of $total zones are on the Free plan. The exporter cannot collect WAF events for Free zones, but the report Worker can. See worker/README.md."
   fi
 
   # Without Account Settings:Read the exporter cannot list accounts, and then

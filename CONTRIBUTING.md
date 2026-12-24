@@ -12,6 +12,8 @@ make check
 
 You can also run one group at a time: `./scripts/check.sh compose`, `prometheus`, `alertmanager`, `dashboards` or `shell`.
 
+For the report Worker, run `npm install`, `npm run typecheck` and `npm test` in `worker/`.
+
 ## Changing things
 
 - **Alert and recording rules.** Add or update a test in `prometheus/tests/cloudflare-waf_test.yml`. Read the comment at the top of `prometheus/rules/cloudflare-recording.yml` first. The exporter's gauges do not behave the way you might expect.

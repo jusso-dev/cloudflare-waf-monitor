@@ -1,0 +1,148 @@
+# Cloudflare WAF and firewall monitoring stack.
+#
+# Settings come from .env. Copy .env.example to .env, or run ./setup.sh.
+# Image versions are pinned here on purpose. Bump them in this file.
+
+name: cloudflare-waf-monitor
+
+x-defaults: &defaults
+  restart: unless-stopped
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+  networks:
+    - monitoring
+  logging:
+    driver: json-file
+    options:
+      max-size: 10m
+      max-file: "3"
+
+services:
+  cloudflare-exporter:
+    <<: *defaults
+    image: lablabs/cloudflare_exporter:0.5.0
+    read_only: true
+    environment:
+      CF_API_TOKEN: ${CF_API_TOKEN:?Set CF_API_TOKEN in .env, or run ./setup.sh}
+      CF_ACCOUNTS: ${CF_ACCOUNTS:-}
+      CF_ZONES: ${CF_ZONES:-}
+      CF_EXCLUDE_ZONES: ${CF_EXCLUDE_ZONES:-}
+      CF_TIMEOUT: ${CF_TIMEOUT:-30s}
+      METRICS_DENYLIST: ${METRICS_DENYLIST:-}
+      LOG_LEVEL: ${EXPORTER_LOG_LEVEL:-error}
+      # Must stay false. When true, the exporter skips every zone metric,
+      # including firewall events.
+      FREE_TIER: "false"
+      # Must stay at 60. The exporter always asks Cloudflare for one minute of
+      # data, so a longer interval leaves gaps and a shorter one counts twice.
+      SCRAPE_INTERVAL: "60"
+    # Reachable on the compose network only. No host port is published.
+    expose:
+      - "8080"
+    # No healthcheck: the image contains only the exporter binary, with no shell
+    # or HTTP client to run one. Prometheus watches it instead, through the
+    # CloudflareExporterDown and CloudflareExporterScrapeFailures alerts.
+
+  prometheus:
+    <<: *defaults
+    image: prom/prometheus:v3.17.0
+    read_only: true
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      # The config file cannot read environment variables, so retention is set
+      # with flags to keep it adjustable from .env.
+      - --storage.tsdb.retention.time=${PROMETHEUS_RETENTION_TIME:-30d}
+      - --storage.tsdb.retention.size=${PROMETHEUS_RETENTION_SIZE:-5GB}
+      - --web.external-url=${PROMETHEUS_EXTERNAL_URL:-http://localhost:9090}
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:${PROMETHEUS_PORT:-9090}:9090"
+    volumes:
+      - ./prometheus:/etc/prometheus:ro
+      - prometheus-data:/prometheus
+    depends_on:
+      - cloudflare-exporter
+      - alertmanager
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:9090/-/healthy"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  alertmanager:
+    <<: *defaults
+    image: prom/alertmanager:v0.35.1
+    read_only: true
+    entrypoint: ["/bin/sh", "/etc/alertmanager/entrypoint.sh"]
+    environment:
+      ALERTMANAGER_EXTERNAL_URL: ${ALERTMANAGER_EXTERNAL_URL:-http://localhost:9093}
+      NOTIFY_CHANNELS: ${NOTIFY_CHANNELS:-}
+      NTFY_URL: ${NTFY_URL:-https://ntfy.sh}
+      NTFY_TOPIC: ${NTFY_TOPIC:-}
+      NTFY_TOKEN: ${NTFY_TOKEN:-}
+      DISCORD_WEBHOOK_URL: ${DISCORD_WEBHOOK_URL:-}
+      SLACK_WEBHOOK_URL: ${SLACK_WEBHOOK_URL:-}
+      PUSHOVER_USER_KEY: ${PUSHOVER_USER_KEY:-}
+      PUSHOVER_API_TOKEN: ${PUSHOVER_API_TOKEN:-}
+      SMTP_SMARTHOST: ${SMTP_SMARTHOST:-}
+      SMTP_FROM: ${SMTP_FROM:-}
+      SMTP_TO: ${SMTP_TO:-}
+      SMTP_USERNAME: ${SMTP_USERNAME:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_REQUIRE_TLS: ${SMTP_REQUIRE_TLS:-true}
+      WEBHOOK_URL: ${WEBHOOK_URL:-}
+      WEBHOOK_BEARER_TOKEN: ${WEBHOOK_BEARER_TOKEN:-}
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:${ALERTMANAGER_PORT:-9093}:9093"
+    volumes:
+      - ./alertmanager:/etc/alertmanager:ro
+      - alertmanager-data:/alertmanager
+    # The rendered config holds secrets, so it lives in memory only.
+    tmpfs:
+      - /tmp
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:9093/-/healthy"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+  grafana:
+    <<: *defaults
+    image: grafana/grafana:13.4.1
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?Set GRAFANA_ADMIN_PASSWORD in .env, or run ./setup.sh}
+      GF_SERVER_ROOT_URL: ${GRAFANA_EXTERNAL_URL:-http://localhost:3000}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana-dashboards/cloudflare-waf-firewall.json
+      # Everything the dashboard needs ships with Grafana, so skip the optional
+      # plugin downloads at start-up.
+      GF_PLUGINS_PREINSTALL_DISABLED: "true"
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:${GRAFANA_PORT:-3000}:3000"
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana-dashboards:ro
+      - grafana-data:/var/lib/grafana
+    depends_on:
+      prometheus:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:3000/api/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 60s
+
+networks:
+  monitoring:
+
+volumes:
+  prometheus-data:
+  alertmanager-data:
+  grafana-data:

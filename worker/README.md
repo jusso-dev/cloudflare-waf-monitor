@@ -83,10 +83,20 @@ curl -X POST https://YOUR-WORKER-ADDRESS/send
 ALLOWED_IPS=203.0.113.7,198.51.100.0/24,2001:db8:1:2::/64
 ```
 
-- There is no password. Anyone on an allowed network can see the report.
+- This is not a login. Anyone on an allowed network can see the report, unless you [add a login](#add-a-login) as well.
 - If your connection uses IPv6, allow your whole network (usually a `/64`), because devices change address often.
 - Home connections can change IP address. If the page stops opening, it shows your new address so you can update the list.
 - Leave `ALLOWED_IPS` empty to turn the page off. Reports are still emailed.
+
+### Add a login
+
+The report lists your weak spots, so it is worth asking people to sign in too. [Cloudflare Access](https://developers.cloudflare.com/cloudflare-one/applications/configure-apps/self-hosted-public-app/) does this without any change to the Worker, and is free for small teams:
+
+1. In the Cloudflare dashboard, open **Zero Trust > Access > Applications** and add a **self-hosted** application.
+2. Set its hostname to your Worker's address, such as `cloudflare-waf-report.YOUR-SUBDOMAIN.workers.dev`.
+3. Add an **Allow** policy that lists the email addresses that may see the report.
+
+People then need to be on an allowed network and signed in. Scheduled emails are not affected, but the `curl` command above stops working, because it cannot sign in.
 
 ### Reporting on more than one account
 

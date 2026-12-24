@@ -147,15 +147,15 @@ export interface Block {
 	since: Date;
 }
 
-/** Addresses and ranges already blocked for every zone, under IP Access Rules. */
-export async function listBlocks(token: string, accountId: string): Promise<Block[]> {
+/** Addresses and ranges blocked under IP Access Rules. The scope is "accounts/ID" or "zones/ID". */
+export async function listBlocks(token: string, scope: string, permission: string): Promise<Block[]> {
 	interface Rule { configuration: { target: string; value: string }; paused?: boolean; created_on: string }
 	const blocks: Block[] = [];
 	for (let page = 1; ; page++) {
 		const body = await get<{ result: Rule[]; result_info?: { total_pages?: number } }>(
 			token,
-			`accounts/${accountId}/firewall/access_rules/rules?mode=block&per_page=1000&page=${page}`,
-			"Account Firewall Access Rules: Read",
+			`${scope}/firewall/access_rules/rules?mode=block&per_page=1000&page=${page}`,
+			permission,
 		);
 		for (const { configuration, paused, created_on } of body.result) {
 			// Rules can also cover countries and networks, which are not addresses.

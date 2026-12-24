@@ -140,7 +140,7 @@ export async function buildReport(settings: ReportSettings, now: Date): Promise<
 		Promise.allSettled(zones.map((zone) => getRules(token, zone, period, eventLimit))),
 		Promise.allSettled(zones.map((zone) => getSslMode(token, zone))),
 		Promise.allSettled(accounts.map((account) => listInsights(token, account))),
-		Promise.allSettled(accounts.map((account) => listBlocks(token, account))),
+		Promise.allSettled(accounts.map((account) => findBlocks(token, account, zones.filter((zone) => zone.account.id === account)))),
 	]);
 
 	const problems = new Problems();
@@ -356,6 +356,24 @@ function findFailingSites(errors: Traffic["errors"], hosts: Count[]): FailingSit
 	return [...sites.values()]
 		.filter(({ count, share }) => count >= MIN_SERVER_ERRORS && share >= MIN_ERROR_SHARE)
 		.sort((a, b) => b.share - a.share || b.count - a.count);
+}
+
+/** Addresses blocked on every zone, either by one rule for the account or by a rule on each zone. */
+async function findBlocks(token: string, account: string, zones: Zone[]): Promise<Block[]> {
+	try {
+		return await listBlocks(token, `accounts/${account}`, "Account Firewall Access Rules: Read");
+	} catch (error) {
+		if (!(error instanceof MissingPermission)) throw error;
+	}
+	// Some logins can manage zones but not the account.
+	const permission = "Account Firewall Access Rules: Read, or Firewall Services: Read on every zone";
+	const [first = [], ...others] = await Promise.all(zones.map((zone) => listBlocks(token, `zones/${zone.id}`, permission)));
+	return first.flatMap((block) => {
+		const same = others.map((blocks) => blocks.find(({ value }) => value === block.value));
+		// Blocked on only some zones means it can still get in elsewhere.
+		if (!same.every((other) => other !== undefined)) return [];
+		return [{ value: block.value, since: new Date(Math.max(...[block, ...same].map(({ since }) => since.getTime()))) }];
+	});
 }
 
 /** Drops warnings about DNS records that have since been deleted. */

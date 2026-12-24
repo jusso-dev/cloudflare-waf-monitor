@@ -33,7 +33,7 @@ You need [Node.js](https://nodejs.org) 22 or later and a domain on Cloudflare to
    | Zone | Zone Settings | Read | Checking the encryption mode |
    | Zone | Zone Security Center Insights | Read | Settings to fix |
    | Account | Account Security Center Insights | Read | Settings to fix |
-   | Account | Account Firewall Access Rules | Read | Recognising addresses you have already blocked |
+   | Account | Account Firewall Access Rules | Read | Recognising addresses you have already blocked. If your login does not offer it, use **Zone > Firewall Services** instead |
 
    Only the first two are essential. Without the others, the report lists what it could not check.
 
@@ -141,7 +141,7 @@ It expects this reply. `classification` is `malicious`, `suspicious`, `benign` o
 
 - **The Workers Free plan suits about 12 zones.** It allows [50 outgoing requests and 10 ms of CPU time](https://developers.cloudflare.com/workers/platform/limits/) per run. Each zone takes between 2 and 3 requests, and each threat intelligence service takes up to 15. With more zones, use the Workers Paid plan.
 - **Rule counts can be partial on busy Free zones.** Cloudflare has no ready-made counts of rules for Free zones, so the Worker reads their newest events one at a time, up to `MAX_EVENTS` shared between them. The report says when it ran out. Every other figure is complete. On Workers Paid you can raise `MAX_EVENTS` to `100000`.
-- **Blocks are recognised when they cover every zone**, under **IP Access Rules** for the whole account. An address blocked only by a zone's own rules can still be suggested.
+- **Blocks are recognised when they cover every zone**, through an **IP Access Rule** for the whole account or one on each zone. An address blocked on only some zones, or in another way such as a custom rule, can still be suggested.
 - **Exposed files are a prompt to check, not proof.** The report looks for paths that attackers commonly try, such as `/.env`, where a site answered with something other than a web page.
 - **Figures can differ slightly from the dashboard.** Cloudflare samples busy zones and estimates the totals. One request can also cause several events.
 - **If a report cannot be produced, you get an email saying why.** If no email arrives at all, check the Worker's logs in the Cloudflare dashboard. The usual cause is `EMAIL_FROM` being on a domain that is not set up for sending.

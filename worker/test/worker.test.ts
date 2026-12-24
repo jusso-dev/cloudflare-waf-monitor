@@ -55,6 +55,7 @@ let insights: Json[];
 let intel: Record<string, (request: { url: URL; init: RequestInit }) => Response>;
 let refuse: RegExp | null;
 let blocks: Json[];
+let zoneBlocks: Record<string, Json[]>;
 let deletedNames: string[];
 let calls: { url: string; query?: string; variables?: Json; body?: Json }[];
 let send: ReturnType<typeof vi.fn>;
@@ -84,6 +85,7 @@ beforeEach(() => {
 	ssl = { paid: "strict", free: "full" };
 	insights = [];
 	blocks = [];
+	zoneBlocks = {};
 	deletedNames = [];
 	// By default every DNS name still has a record.
 	intel = {
@@ -108,7 +110,10 @@ beforeEach(() => {
 		// One zone per page, to exercise paging.
 		if (url.pathname.endsWith("/zones")) return Response.json({ result: zones.slice(page - 1, page), result_info: { total_pages: zones.length } });
 		if (url.pathname.endsWith("/settings/ssl")) return Response.json({ result: { value: ssl[url.pathname.split("/").at(-3)!] } });
-		if (url.pathname.endsWith("/access_rules/rules")) return Response.json({ result: blocks, result_info: { total_pages: 1 } });
+		if (url.pathname.endsWith("/access_rules/rules")) {
+			const [scope, id] = url.pathname.split("/").slice(3);
+			return Response.json({ result: scope === "zones" ? (zoneBlocks[id!] ?? []) : blocks, result_info: { total_pages: 1 } });
+		}
 		if (url.pathname.endsWith("/insights")) return Response.json({ result: { issues: page === 1 ? insights : [], count: insights.length } });
 
 		const ids: string[] = body.variables.zones;
@@ -292,6 +297,20 @@ describe("things you have already dealt with", () => {
 		const { text } = await report();
 		expect(attention(text)).toContain(ATTACKER);
 		expect(text).toContain("Your list of blocked addresses could not be read:");
+	});
+
+	it("recognises a block added to each zone when the token cannot read the account", async () => {
+		refuse = /accounts\/acc\/firewall/;
+		zoneBlocks = { paid: [block(ATTACKER)], free: [block(ATTACKER, "ip", { created_on: "2026-12-24T05:00:00Z" })] };
+		let { text } = await report();
+		expect(attention(text)).not.toContain(ATTACKER);
+		expect(text).toContain("Blocked on all zones since 24 Dec 2026");
+		expect(text).not.toContain("Your list of blocked addresses could not be read");
+
+		// Blocked on one zone only, so it can still get in through the other.
+		zoneBlocks = { paid: [block(ATTACKER)] };
+		({ text } = await report());
+		expect(attention(text)).toContain(ATTACKER);
 	});
 
 	it("drops a takeover warning once the DNS record is deleted, but not if the check fails", async () => {

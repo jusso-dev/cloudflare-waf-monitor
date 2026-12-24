@@ -1,0 +1,30 @@
+global:
+  scrape_interval: 30s
+  scrape_timeout: 10s
+  evaluation_interval: 30s
+
+rule_files:
+  - /etc/prometheus/rules/*.yml
+  - /etc/prometheus/alerts/*.yml
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ["alertmanager:9093"]
+
+scrape_configs:
+  # The exporter refreshes its metrics once a minute. Scraping twice as often
+  # means every refresh is seen. rules/cloudflare-recording.yml relies on this
+  # 30 second interval, so change both together.
+  - job_name: cloudflare-exporter
+    scrape_interval: 30s
+    static_configs:
+      - targets: ["cloudflare-exporter:8080"]
+
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]
+
+  - job_name: alertmanager
+    static_configs:
+      - targets: ["alertmanager:9093"]

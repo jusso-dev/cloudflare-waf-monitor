@@ -1,0 +1,178 @@
+# Alert rules. To change a threshold, edit the number marked "threshold" and run
+# "make reload". The README lists every default.
+#
+# Labels used for routing in alertmanager/alertmanager.yml:
+#   severity:  critical, warning or info
+#   component: waf (something is hitting a zone), exporter or cloudflare-api
+#              (the monitoring itself is not working)
+
+groups:
+  - name: cloudflare-waf
+    rules:
+      # A sudden jump: well above this zone's own recent average, and large enough
+      # to matter. Waits for an hour of history (120 scrapes) before judging.
+      - alert: CloudflareWafBlockSpike
+        expr: |
+          cloudflare:zone_blocks:sum5m > 50                                    # threshold: blocks in 5 minutes
+          unless on (account, zone)
+          cloudflare:zone_blocks:sum5m <= 5 * cloudflare:zone_blocks:baseline5m  # threshold: times the 6 hour average
+          and on ()
+          count_over_time(up{job="cloudflare-exporter"}[6h] offset 5m) >= 120
+        for: 1m
+        keep_firing_for: 10m
+        labels:
+          severity: warning
+          component: waf
+        annotations:
+          summary: "Block spike on {{ $labels.zone }}"
+          description: "{{ $value | humanize }} requests blocked on {{ $labels.zone }} in 5 minutes, more than 5 times its 6 hour average."
+
+      # A very large burst, whatever the zone's history. Mutes the warnings above
+      # and below for the same zone.
+      - alert: CloudflareWafBlockFlood
+        expr: cloudflare:zone_blocks:sum5m > 1000                              # threshold: blocks in 5 minutes
+        for: 1m
+        keep_firing_for: 10m
+        labels:
+          severity: critical
+          component: waf
+        annotations:
+          summary: "Very high block volume on {{ $labels.zone }}"
+          description: "{{ $value | humanize }} requests blocked on {{ $labels.zone }} in 5 minutes. This may be an attack in progress."
+
+      - alert: CloudflareWafHighBlockRateZone
+        expr: |
+          sum by (account, zone) (
+            sum_over_time(cloudflare:firewall_events:new{outcome="blocked"}[15m])
+          ) / 15 > 20                                                          # threshold: blocks per minute
+        for: 15m
+        keep_firing_for: 10m
+        labels:
+          severity: warning
+          component: waf
+        annotations:
+          summary: "Sustained blocking on {{ $labels.zone }}"
+          description: "{{ $labels.zone }} has averaged {{ $value | humanize }} blocks per minute over the last 15 minutes, and has been above the threshold for at least that long."
+
+      - alert: CloudflareWafHighBlockRateRule
+        expr: |
+          sum by (account, zone, source, rule) (
+            sum_over_time(cloudflare:firewall_events:new{outcome="blocked"}[15m])
+          ) / 15 > 10                                                          # threshold: blocks per minute
+        for: 15m
+        keep_firing_for: 10m
+        labels:
+          severity: warning
+          component: waf
+        annotations:
+          summary: "One rule is blocking heavily on {{ $labels.zone }}"
+          description: "Rule {{ $labels.rule }} ({{ $labels.source }}) has averaged {{ $value | humanize }} blocks per minute on {{ $labels.zone }} over the last 15 minutes. Check for an attack or a false positive."
+
+      # Counts every action, including log, so rules in monitor-only mode show up.
+      - alert: CloudflareManagedWafHits
+        expr: |
+          sum by (account, zone, rule) (
+            sum_over_time(cloudflare:firewall_events:new{ruleset="managed"}[15m])
+          ) > 25                                                               # threshold: hits in 15 minutes
+        for: 1m
+        keep_firing_for: 15m
+        labels:
+          severity: info
+          component: waf
+        annotations:
+          summary: "Managed WAF rule hits on {{ $labels.zone }}"
+          description: "Managed rule {{ $labels.rule }} matched {{ $value | humanize }} requests on {{ $labels.zone }} in 15 minutes."
+
+      - alert: CloudflareOwaspHits
+        expr: |
+          sum by (account, zone) (
+            sum_over_time(cloudflare:firewall_events:new{ruleset="owasp"}[15m])
+          ) > 10                                                               # threshold: hits in 15 minutes
+        for: 1m
+        keep_firing_for: 15m
+        labels:
+          severity: info
+          component: waf
+        annotations:
+          summary: "OWASP rule hits on {{ $labels.zone }}"
+          description: "The OWASP Core Ruleset matched {{ $value | humanize }} requests on {{ $labels.zone }} in 15 minutes. This usually means someone is probing for vulnerabilities."
+
+      # Counts challenges issued. Solved and bypassed challenges are not included.
+      - alert: CloudflareHighChallengeRate
+        expr: |
+          sum by (account, zone) (
+            sum_over_time(cloudflare:firewall_events:new{outcome="challenged"}[15m])
+          ) / 15 > 10                                                          # threshold: challenges per minute
+        for: 10m
+        keep_firing_for: 10m
+        labels:
+          severity: warning
+          component: waf
+        annotations:
+          summary: "High challenge rate on {{ $labels.zone }}"
+          description: "{{ $labels.zone }} has averaged {{ $value | humanize }} challenges per minute over the last 15 minutes. Check for bot traffic, or a rule challenging real visitors."
+
+  - name: cloudflare-monitoring-health
+    rules:
+      - alert: CloudflareExporterDown
+        expr: up{job="cloudflare-exporter"} == 0 or absent(up{job="cloudflare-exporter"})
+        for: 3m
+        labels:
+          severity: critical
+          component: exporter
+        annotations:
+          summary: "Cloudflare exporter is down"
+          description: "Prometheus has not been able to scrape the exporter for 3 minutes, so WAF alerts are not working. Check: docker compose logs cloudflare-exporter"
+
+      - alert: CloudflareExporterScrapeFailures
+        expr: |
+          avg_over_time(up{job="cloudflare-exporter"}[30m]) < 0.9              # threshold: share of good scrapes
+          and up{job="cloudflare-exporter"} == 1
+        for: 5m
+        labels:
+          severity: warning
+          component: exporter
+        annotations:
+          summary: "Cloudflare exporter scrapes are failing intermittently"
+          description: "Only {{ $value | humanizePercentage }} of scrapes succeeded in the last 30 minutes. The exporter may be restarting or overloaded."
+
+      # The exporter has no API error metric. These three alerts infer API trouble
+      # from what it does, or does not, report.
+      - alert: CloudflareNoZoneData
+        expr: |
+          up{job="cloudflare-exporter"} == 1
+          unless on () count(cloudflare_zone_requests_total)
+        for: 15m
+        labels:
+          severity: warning
+          component: cloudflare-api
+        annotations:
+          summary: "No Cloudflare zone data, so nothing is being monitored"
+          description: "The exporter is running but has not returned data for any zone. Usual causes: an invalid token, a missing token permission, CF_ACCOUNTS not set, or every zone being on the Free plan. Check: docker compose logs cloudflare-exporter"
+
+      - alert: CloudflareZoneDataStale
+        expr: |
+          count(cloudflare_zone_requests_total) > 0
+          unless on () count(count_over_time(cloudflare:http:updated[30m]))    # threshold: time without an update
+        for: 5m
+        labels:
+          severity: warning
+          component: cloudflare-api
+        annotations:
+          summary: "Cloudflare zone data has stopped updating"
+          description: "No zone has had new data for 30 minutes. The Cloudflare API is probably rejecting or timing out requests. Check: docker compose logs cloudflare-exporter"
+
+      # Uses the exporter's only API success timestamp, which comes from its R2
+      # query. It needs the Account Analytics:Read permission. Without it the
+      # timestamp never moves off zero and this alert stays quiet.
+      - alert: CloudflareApiErrors
+        expr: |
+          time() - cloudflare_r2_traffic_scrape_timestamp_seconds > 600        # threshold: seconds since last success
+          and max_over_time(cloudflare_r2_traffic_scrape_timestamp_seconds[1d]) > 0
+        for: 5m
+        labels:
+          severity: warning
+          component: cloudflare-api
+        annotations:
+          summary: "Cloudflare API queries are failing"
+          description: "Account queries{{ with $labels.account }} for {{ . }}{{ end }} worked earlier but have been failing for more than 10 minutes. Possible causes: a revoked or expired token, rate limiting, or a Cloudflare API outage. Check: docker compose logs cloudflare-exporter"

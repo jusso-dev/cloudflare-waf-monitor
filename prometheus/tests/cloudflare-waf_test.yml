@@ -1,0 +1,169 @@
+# Unit tests for the recording and alert rules. Run with "make check".
+
+rule_files:
+  - ../rules/cloudflare-recording.yml
+  - ../alerts/cloudflare-waf.yml
+
+evaluation_interval: 30s
+
+tests:
+  # The exporter keeps reporting the last active minute after a zone goes quiet.
+  # The 600 blocks below must be counted once and must not keep an alert firing.
+  - name: a frozen gauge is counted once
+    interval: 30s
+    input_series:
+      - series: 'up{job="cloudflare-exporter", instance="e"}'
+        values: '1x400'
+      - series: 'cloudflare_zone_firewall_events_count{job="cloudflare-exporter", instance="e", account="a", zone="z.example", action="block", source="firewallCustom", rule="r", host="h", country="AU"}'
+        values: '_x150 600x250'
+    promql_expr_test:
+      - expr: sum_over_time(cloudflare:firewall_events:new[3h])
+        eval_time: 2h
+        exp_samples:
+          - labels: '{job="cloudflare-exporter", instance="e", account="a", zone="z.example", action="block", source="firewallCustom", rule="r", host="h", country="AU", outcome="blocked"}'
+            value: 600
+    alert_rule_test:
+      # The burst arrives at 75m30s.
+      - eval_time: 78m
+        alertname: CloudflareWafBlockSpike
+        exp_alerts:
+          - exp_labels: {severity: warning, component: waf, account: a, zone: z.example}
+            exp_annotations:
+              summary: "Block spike on z.example"
+              description: "600 requests blocked on z.example in 5 minutes, more than 5 times its 6 hour average."
+      - eval_time: 2h
+        alertname: CloudflareWafBlockSpike
+        exp_alerts: []
+      - eval_time: 2h
+        alertname: CloudflareWafHighBlockRateZone
+        exp_alerts: []
+
+  - name: a failed scrape does not recount old data
+    interval: 30s
+    input_series:
+      - series: 'up{job="cloudflare-exporter", instance="e"}'
+        values: '1x10 0 1x30'
+      - series: 'cloudflare_zone_firewall_events_count{job="cloudflare-exporter", instance="e", account="a", zone="z.example", action="block", source="firewallCustom", rule="r", host="h", country="AU"}'
+        values: '_ 40x9 stale 40x30'
+    promql_expr_test:
+      - expr: sum(sum_over_time(cloudflare:firewall_events:new[20m]))
+        eval_time: 20m
+        exp_samples:
+          - labels: '{}'
+            value: 40
+
+  - name: steady blocking raises the rate alerts but is not a spike
+    interval: 30s
+    input_series:
+      - series: 'up{job="cloudflare-exporter", instance="e"}'
+        values: '1x400'
+      # A new value every minute, averaging about 31 blocks per minute.
+      - series: 'cloudflare_zone_firewall_events_count{job="cloudflare-exporter", instance="e", account="a", zone="z.example", action="block", source="firewallCustom", rule="bad_bots", host="h", country="AU"}'
+        values: '30 30 32 32 30 30 32 32 30 30 32 32 30 30 32 32 30 30 32 32 30 30 32 32 30 30 32 32 30 30 32 32 30 30 32 32 30 30 32 32 30 30 32 32 30 30 32 32 30 30 32 32 30 30 32 32 30 30 32 32 30 30 32 32 30 30 32 32 30 30 32 32 30 30 32 32 30 30 32 32 30 30 32 32 30 30 32 32 30 30 32 32 30 30 32 32 30 30 32 32 30 30 32 32 30 30 32 32 30 30 32 32 30 30 32 32 30 30 32 32 30 30 32 32 30 30 32 32 30 30 32 32 30 30 32 32 30 30 32 32 30 30 32 32'
+    alert_rule_test:
+      - eval_time: 65m
+        alertname: CloudflareWafHighBlockRateZone
+        exp_alerts:
+          - exp_labels: {severity: warning, component: waf, account: a, zone: z.example}
+            exp_annotations:
+              summary: "Sustained blocking on z.example"
+              description: "z.example has averaged 31.07 blocks per minute over the last 15 minutes, and has been above the threshold for at least that long."
+      - eval_time: 65m
+        alertname: CloudflareWafHighBlockRateRule
+        exp_alerts:
+          - exp_labels: {severity: warning, component: waf, account: a, zone: z.example, source: firewallCustom, rule: bad_bots}
+            exp_annotations:
+              summary: "One rule is blocking heavily on z.example"
+              description: "Rule bad_bots (firewallCustom) has averaged 31.07 blocks per minute on z.example over the last 15 minutes. Check for an attack or a false positive."
+      - eval_time: 65m
+        alertname: CloudflareWafBlockSpike
+        exp_alerts: []
+      - eval_time: 65m
+        alertname: CloudflareWafBlockFlood
+        exp_alerts: []
+
+  - name: managed, OWASP and challenge events are told apart
+    interval: 30s
+    input_series:
+      - series: 'up{job="cloudflare-exporter", instance="e"}'
+        values: '1x60'
+      - series: 'cloudflare_zone_firewall_events_count{job="cloudflare-exporter", instance="e", account="a", zone="z.example", action="log", source="firewallManaged", host="h", country="AU"}'
+        values: '_ 30x60'
+      - series: 'cloudflare_zone_firewall_events_count{job="cloudflare-exporter", instance="e", account="a", zone="z.example", action="block", source="firewallManaged", rule="949110:_inbound_anomaly_score_exceeded", host="h", country="AU"}'
+        values: '_ 20x60'
+      - series: 'cloudflare_zone_firewall_events_count{job="cloudflare-exporter", instance="e", account="a", zone="z.example", action="managed_challenge", source="botFight", host="h", country="AU"}'
+        values: '_ 200x60'
+      - series: 'cloudflare_zone_firewall_events_count{job="cloudflare-exporter", instance="e", account="a", zone="z.example", action="managed_challenge_bypassed", source="botFight", host="h", country="AU"}'
+        values: '_ 900x60'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: CloudflareManagedWafHits
+        exp_alerts:
+          - exp_labels: {severity: info, component: waf, account: a, zone: z.example, rule: unnamed}
+            exp_annotations:
+              summary: "Managed WAF rule hits on z.example"
+              description: "Managed rule unnamed matched 30 requests on z.example in 15 minutes."
+      - eval_time: 5m
+        alertname: CloudflareOwaspHits
+        exp_alerts:
+          - exp_labels: {severity: info, component: waf, account: a, zone: z.example}
+            exp_annotations:
+              summary: "OWASP rule hits on z.example"
+              description: "The OWASP Core Ruleset matched 20 requests on z.example in 15 minutes. This usually means someone is probing for vulnerabilities."
+      - eval_time: 12m
+        alertname: CloudflareHighChallengeRate
+        exp_alerts:
+          - exp_labels: {severity: warning, component: waf, account: a, zone: z.example}
+            exp_annotations:
+              summary: "High challenge rate on z.example"
+              description: "z.example has averaged 13.33 challenges per minute over the last 15 minutes. Check for bot traffic, or a rule challenging real visitors."
+
+  - name: exporter down
+    interval: 30s
+    input_series:
+      - series: 'up{job="cloudflare-exporter", instance="e"}'
+        values: '1x4 0x20'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: CloudflareExporterDown
+        exp_alerts:
+          - exp_labels: {severity: critical, component: exporter, job: cloudflare-exporter, instance: e}
+            exp_annotations:
+              summary: "Cloudflare exporter is down"
+              description: "Prometheus has not been able to scrape the exporter for 3 minutes, so WAF alerts are not working. Check: docker compose logs cloudflare-exporter"
+
+  - name: exporter running but returning no zones
+    interval: 30s
+    input_series:
+      - series: 'up{job="cloudflare-exporter", instance="e"}'
+        values: '1x60'
+    promql_expr_test:
+      - expr: count(ALERTS{alertname="CloudflareNoZoneData", alertstate="firing"})
+        eval_time: 20m
+        exp_samples:
+          - labels: '{}'
+            value: 1
+
+  - name: zone data and API timestamp both stop
+    interval: 30s
+    input_series:
+      - series: 'up{job="cloudflare-exporter", instance="e"}'
+        values: '1x200'
+      - series: 'cloudflare_zone_requests_total{job="cloudflare-exporter", instance="e", account="a", zone="z.example"}'
+        values: '0+10x10 100x190'
+      - series: 'cloudflare_zone_bandwidth_total{job="cloudflare-exporter", instance="e", account="a", zone="z.example"}'
+        values: '0+999x10 9990x190'
+      - series: 'cloudflare_r2_traffic_scrape_timestamp_seconds{job="cloudflare-exporter", instance="e", account="A"}'
+        values: '0+30x10 0x190'
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing", component="cloudflare-api"})
+        eval_time: 45m
+        exp_samples:
+          - labels: '{alertname="CloudflareApiErrors"}'
+            value: 1
+          - labels: '{alertname="CloudflareZoneDataStale"}'
+            value: 1
+      # Neither may fire while data is still arriving.
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 5m
+        exp_samples: []

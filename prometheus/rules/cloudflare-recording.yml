@@ -1,0 +1,118 @@
+# Recording rules that turn the exporter's raw gauges into countable events.
+#
+# Why this exists: cloudflare_zone_firewall_events_count is a gauge holding the
+# number of events in a single minute. When a minute has no events the exporter
+# leaves the previous values in place, so a zone that was attacked once and then
+# went quiet keeps reporting the attack until its next event. Alerting on the raw
+# metric would fire and never resolve.
+#
+# The ":updated" rules detect a refresh by comparing each scrape with the one
+# before it. The ":new" rules keep a sample only when there was a refresh. Each
+# minute of data is then counted once, and this gives a true event count:
+#
+#   sum by (zone) (sum_over_time(cloudflare:firewall_events:new[1h]))
+#
+# Limitation: two consecutive active minutes with identical counts and labels
+# look the same as no refresh, so the second is not counted. This only matters
+# for a very low, perfectly steady trickle of events.
+#
+# The 30s offsets must match scrape_interval in prometheus.yml.
+
+groups:
+  - name: cloudflare-events
+    interval: 30s
+    rules:
+      # A zone's firewall data was refreshed: a value changed, or a series
+      # appeared or disappeared. The up check stops one failed scrape from making
+      # old data look new.
+      - record: cloudflare:firewall_events:updated
+        expr: |
+          (
+            count by (account, zone) (
+              cloudflare_zone_firewall_events_count
+              != (cloudflare_zone_firewall_events_count offset 30s)
+            )
+            or
+            count by (account, zone) (
+              cloudflare_zone_firewall_events_count
+              unless (cloudflare_zone_firewall_events_count offset 30s)
+            )
+            or
+            count by (account, zone) (
+              (cloudflare_zone_firewall_events_count offset 30s)
+              unless cloudflare_zone_firewall_events_count
+            )
+          )
+          and on () (up{job="cloudflare-exporter"} offset 30s == 1)
+
+      # New firewall events, with labels added so that alerts and dashboards share
+      # one definition of each:
+      #   outcome="blocked" or "challenged" (absent for log, skip, solved and so on)
+      #   ruleset="managed" or "owasp"      (absent for custom rules, rate limits...)
+      # OWASP matches surface as one rule, "949110: Inbound Anomaly Score Exceeded".
+      # Matching is case-insensitive and allows for underscores because Cloudflare
+      # spells these values differently between its APIs. Events the exporter cannot
+      # match to a rule name are labelled "unnamed".
+      - record: cloudflare:firewall_events:new
+        expr: |
+          label_replace(
+            label_replace(
+              label_replace(
+                label_replace(
+                  label_replace(
+                    cloudflare_zone_firewall_events_count
+                      and on (account, zone) cloudflare:firewall_events:updated,
+                    "outcome", "blocked", "action", "(?i)(block|drop|(force_?)?connection_?close)"
+                  ),
+                  "outcome", "challenged", "action", "(?i)(js_?|managed_?)?challenge"
+                ),
+                "ruleset", "managed", "source", "(?i)(waf|firewall_?managed)"
+              ),
+              "ruleset", "owasp", "rule", "(?i).*(949110|inbound_anomaly_score).*"
+            ),
+            "rule", "unnamed", "rule", ""
+          )
+
+      # Blocks per zone over the last 5 minutes.
+      - record: cloudflare:zone_blocks:sum5m
+        expr: |
+          sum by (account, zone) (
+            sum_over_time(cloudflare:firewall_events:new{outcome="blocked"}[5m])
+          )
+
+      # Average blocks per 5 minutes over the previous 6 hours, used as the
+      # baseline for spike detection. Dividing by the time the exporter was
+      # actually up (10 scrapes per 5 minutes) keeps it fair on new installs.
+      - record: cloudflare:zone_blocks:baseline5m
+        expr: |
+          sum by (account, zone) (
+            sum_over_time(cloudflare:firewall_events:new{outcome="blocked"}[6h] offset 5m)
+          )
+          / on () group_left ()
+          (count_over_time(up{job="cloudflare-exporter"}[6h] offset 5m) / 10)
+
+      # HTTP totals have the same freeze-when-idle behaviour. Bytes served change
+      # with practically any traffic, which makes them a good refresh signal.
+      - record: cloudflare:http:updated
+        expr: |
+          (
+            count by (account, zone) (
+              cloudflare_zone_bandwidth_total != (cloudflare_zone_bandwidth_total offset 30s)
+            )
+            or
+            count by (account, zone) (
+              cloudflare_zone_requests_total != (cloudflare_zone_requests_total offset 30s)
+            )
+            or
+            count by (account, zone) (
+              cloudflare_zone_requests_total unless (cloudflare_zone_requests_total offset 30s)
+            )
+          )
+          and on () (up{job="cloudflare-exporter"} offset 30s == 1)
+
+      - record: cloudflare:http_requests:new
+        expr: cloudflare_zone_requests_total and on (account, zone) cloudflare:http:updated
+
+      # Countries with no threats are dropped to keep the series count down.
+      - record: cloudflare:http_threats_country:new
+        expr: (cloudflare_zone_threats_country > 0) and on (account, zone) cloudflare:http:updated

@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: Validate configuration
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Docker Compose config
+        run: ./scripts/check.sh compose
+
+      - name: Prometheus config, rules and rule tests (promtool)
+        run: ./scripts/check.sh prometheus
+
+      - name: Alertmanager config (amtool)
+        run: ./scripts/check.sh alertmanager
+
+      - name: Grafana dashboard JSON
+        run: ./scripts/check.sh dashboards
+
+      - name: Shell scripts (shellcheck)
+        run: ./scripts/check.sh shell

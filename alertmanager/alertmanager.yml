@@ -1,0 +1,84 @@
+# Alertmanager routing, inhibition and receivers.
+#
+# There are two ways to turn on notifications:
+#
+#   1. Set NOTIFY_CHANNELS and that channel's values in .env, or run ./setup.sh.
+#      At start-up, entrypoint.sh replaces the CHANNELS marker line at the bottom
+#      of this file with the matching receiver config. The result is held in
+#      memory, so secrets never end up in this file.
+#
+#   2. Leave NOTIFY_CHANNELS empty and uncomment an example below. Do not commit
+#      the result, because it will contain your secrets.
+#
+# With neither, alerts still show in the Alertmanager and Grafana interfaces but
+# nothing is sent. Run "make reload" after editing this file.
+
+route:
+  receiver: notifications
+  # One notification per zone, listing everything firing for it, rather than one
+  # message per alert.
+  group_by: [account, zone]
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 12h
+  routes:
+    - matchers: [severity="critical"]
+      receiver: notifications
+      group_wait: 10s
+      repeat_interval: 2h
+    # Routine probing. Reported once, then at most once a day while it continues.
+    - matchers: [severity="info"]
+      receiver: notifications
+      group_wait: 2m
+      group_interval: 30m
+      repeat_interval: 24h
+
+inhibit_rules:
+  # With the exporter down every other alert is a side effect.
+  - name: exporter-down-mutes-everything-else
+    source_matchers: [alertname="CloudflareExporterDown"]
+    target_matchers: [alertname!="CloudflareExporterDown", component=~"waf|exporter|cloudflare-api"]
+
+  # A flood on a zone makes its lesser alerts redundant.
+  - name: critical-mutes-lower-severity-for-the-same-zone
+    source_matchers: [severity="critical", component="waf"]
+    target_matchers: [severity=~"warning|info", component="waf"]
+    equal: [account, zone]
+
+  # A stale-data alert already covers failing API queries.
+  - name: stale-data-mutes-api-errors
+    source_matchers: [alertname="CloudflareZoneDataStale"]
+    target_matchers: [alertname="CloudflareApiErrors"]
+
+receivers:
+  - name: notifications
+    # Examples for option 2. ntfy and generic webhooks both belong under one
+    # webhook_configs key, so list them together if you use both.
+    #
+    # webhook_configs:
+    #   # ntfy, using its built-in alertmanager message template
+    #   - url: https://ntfy.sh/your-topic?template=alertmanager
+    #     # http_config:
+    #     #   authorization:
+    #     #     credentials: tk_your_access_token
+    #   # Any other service that accepts Alertmanager's JSON
+    #   - url: https://example.com/hook
+    # discord_configs:
+    #   - webhook_url: https://discord.com/api/webhooks/...
+    # slack_configs:
+    #   - api_url: https://hooks.slack.com/services/...
+    #     send_resolved: true
+    # pushover_configs:
+    #   - user_key: your-user-key
+    #     token: your-application-token
+    #     priority: '{{ if and (eq .Status "firing") (eq .CommonLabels.severity "critical") }}1{{ else }}0{{ end }}'
+    # email_configs:
+    #   - to: you@example.com
+    #     from: alerts@example.com
+    #     smarthost: smtp.example.com:587
+    #     auth_username: alerts@example.com
+    #     auth_password: your-password
+    #     send_resolved: true
+    #
+    # Do not edit or remove the next line. entrypoint.sh looks for it.
+    # @CHANNELS@

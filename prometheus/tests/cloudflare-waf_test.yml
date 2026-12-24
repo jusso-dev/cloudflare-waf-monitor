@@ -6,6 +6,13 @@ rule_files:
 
 evaluation_interval: 30s
 
+# Without this, promtool runs the groups in random order, and an alert may be
+# checked before the recording rules it reads have caught up.
+group_eval_order:
+  - cloudflare-events
+  - cloudflare-waf
+  - cloudflare-monitoring-health
+
 tests:
   # The exporter keeps reporting the last active minute after a zone goes quiet.
   # The 600 blocks below must be counted once and must not keep an alert firing.

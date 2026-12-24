@@ -7,7 +7,7 @@ There are two versions. Use either one, or both:
 | | Docker stack (this page) | [Report Worker](worker/README.md) |
 | --- | --- | --- |
 | Runs on | Your own machine, in Docker Compose | Cloudflare Workers, with no server |
-| Gives you | A live dashboard, and alerts within minutes | A simple daily report by email |
+| Gives you | A live dashboard, and alerts within minutes | A daily report by email, covering traffic, risks and threat intelligence |
 | Free plan zones | No | Yes |
 | Source IP addresses | No | Yes |
 

@@ -1,7 +1,7 @@
 // Turns a report into an email subject, plain text and HTML.
 
 import type { Totals } from "./cloudflare.ts";
-import type { Report, ReportZone } from "./report.ts";
+import { type Attacker, type AttentionItem, type Report, some } from "./report.ts";
 
 export interface Message {
 	subject: string;
@@ -45,25 +45,42 @@ function countryName(code: string): string {
 	}
 }
 
+// What a server error status usually means for a site behind Cloudflare.
+const SERVER_ERRORS: Record<number, string> = {
+	520: "your server sent a reply Cloudflare could not understand",
+	521: "your server refused the connection",
+	522: "your server did not answer in time",
+	523: "your server could not be reached",
+	524: "your server took too long to respond",
+	525: "the TLS handshake with your server failed",
+	526: "your server's certificate is not valid",
+	530: "Cloudflare could not find your server, often a stopped tunnel or a DNS problem",
+};
+
 // Below this, a percentage makes a couple of events look like a surge.
 const MIN_FOR_PERCENTAGE = 20;
 
-/** For example "up 40%", or "" when a percentage would be wrong or misleading. */
-function change(current: Totals, previous: Totals): string {
-	if (current.partial || previous.partial || previous.blocked < MIN_FOR_PERCENTAGE) return "";
-	const percent = Math.round(((current.blocked - previous.blocked) / previous.blocked) * 100);
+/** For example "up 40%", or "" when a percentage would mislead. */
+function change(current: number, previous: number): string {
+	if (previous < MIN_FOR_PERCENTAGE) return "";
+	const percent = Math.round(((current - previous) / previous) * 100);
 	if (percent === 0) return "unchanged";
 	return `${percent > 0 ? "up" : "down"} ${format(Math.abs(percent))}%`;
 }
 
-function zoneChange({ current, previous }: ReportZone): string {
-	return change(current, previous) || `was ${format(previous.blocked)}${previous.partial ? "+" : ""}`;
+function share(part: number, whole: number): string {
+	if (whole === 0) return "0%";
+	const percent = (part / whole) * 100;
+	return `${percent > 0 && percent < 0.1 ? "<0.1" : percent.toLocaleString("en-AU", { maximumFractionDigits: 1 })}%`;
 }
 
-/** Explains the one failure that has a clear cause but an unhelpful message. */
-function explain(reason: string): string {
-	return /too many subrequests/i.test(reason) ? "the Workers Free plan can only read about 48 zones" : reason;
+function size(bytes: number): string {
+	const units = ["B", "KB", "MB", "GB", "TB"];
+	const power = bytes < 1 ? 0 : Math.min(units.length - 1, Math.floor(Math.log10(bytes) / 3));
+	return `${(bytes / 1000 ** power).toLocaleString("en-AU", { maximumFractionDigits: 1 })} ${units[power]}`;
 }
+
+const permitted = (totals: Totals) => totals.requests - totals.blocked - totals.challenged;
 
 function periodLength(hours: number): string {
 	return hours % 24 === 0 && hours > 24 ? `${hours / 24} days` : plural(hours, "hour");
@@ -71,6 +88,8 @@ function periodLength(hours: number): string {
 
 interface Table {
 	title: string;
+	/** Shown under the title. */
+	intro?: string;
 	/** The first column is a name. The rest are figures, aligned right. */
 	columns: string[];
 	rows: { name: string; detail?: string; figures: string[] }[];
@@ -81,71 +100,142 @@ function describe(report: Report, timeZone: string) {
 	const date = new Intl.DateTimeFormat("en-AU", { timeZone, dateStyle: "medium", timeStyle: "short" });
 	const { current, previous } = report;
 	const length = periodLength(report.hours);
-	const trend = change(current, previous);
-	const blocked = `${current.partial ? "at least " : ""}${format(current.blocked)} blocked`;
+	const blocks = change(current.blocked, previous.blocked);
+	const traffic = change(current.requests, previous.requests);
 
 	const summary = [
-		`${blocked[0]!.toUpperCase()}${blocked.slice(1)} and ${format(current.challenged)} challenged in the last ${length}, across ${plural(report.zones.length, "zone")}.`,
+		`${format(current.requests)} requests in the last ${length}, across ${plural(report.zones.length, "zone")}. ` +
+			`${format(permitted(current))} were permitted (${share(permitted(current), current.requests)}), ` +
+			`${format(current.blocked)} blocked and ${format(current.challenged)} challenged. ${size(current.bytes)} was served.`,
 	];
-	if (trend) summary.push(`Blocks are ${trend} on the ${length} before (${format(previous.blocked)}).`);
-	else if (!previous.partial) summary.push(`Blocked in the ${length} before: ${format(previous.blocked)}.`);
+	if (traffic || blocks) {
+		const parts = [traffic && `traffic is ${traffic}`, blocks && `blocks are ${blocks}`].filter(Boolean).join(" and ");
+		summary.push(`${parts.charAt(0).toUpperCase()}${parts.slice(1)} on the ${length} before.`);
+	}
 
-	// A zone that dropped to nothing is worth showing too.
-	const isActive = (zone: ReportZone) =>
-		zone.current.blocked + zone.current.challenged + zone.previous.blocked + zone.previous.challenged > 0;
-	const quiet = report.zones.filter((zone) => !isActive(zone)).map((zone) => zone.name);
-	const ranked = (counts: [string, number][], name: (key: string) => string) =>
-		counts.map(([key, count]) => ({ name: name(key), figures: [format(count)] }));
+	const counts = (items: { key: string; count: number }[], name: (key: string) => string = (key) => key || "Unknown") =>
+		items.map(({ key, count }) => ({ name: name(key), figures: [format(count)] }));
+	const statusRow = (statusClass: number, name: string) => {
+		const count = report.statusClasses.get(statusClass) ?? 0;
+		return { name, figures: [format(count), share(count, permitted(current))] };
+	};
+	const services = report.intelServices.join(", ");
+	const added = report.attention.filter(({ isNew }) => isNew).length;
 
 	const tables: Table[] = [
 		{
 			title: "Zones",
-			columns: ["Zone", "Blocked", "Change", "Challenged"],
-			rows: report.zones.filter(isActive).map((zone) => {
-				const more = zone.current.partial ? "+" : "";
+			columns: ["Zone", "Requests", "Permitted", "Blocked"],
+			rows: report.zones.map((zone) => {
+				const blockChange = change(zone.current.blocked, zone.previous.blocked);
+				const details = [
+					zone.current.challenged > 0 && `${format(zone.current.challenged)} challenged`,
+					zone.serverErrors > 0 && plural(zone.serverErrors, "server error"),
+					blockChange && `blocks ${blockChange}`,
+				];
 				return {
 					name: zone.name,
-					figures: [format(zone.current.blocked) + more, zoneChange(zone), format(zone.current.challenged) + more],
+					detail: details.filter(Boolean).join(", "),
+					figures: [format(zone.current.requests), format(permitted(zone.current)), format(zone.current.blocked)],
 				};
 			}),
 		},
 		{
-			title: "Top rules",
+			title: "Most-blocked addresses",
+			intro:
+				"How many of their requests were blocked, how many were let in, and how many of those got a successful reply." +
+				(services ? ` Checked against ${services}.` : " No threat intelligence service is set up."),
+			columns: ["Address", "Blocked", "Let in", "Succeeded"],
+			rows: report.attackers.map((attacker) => ({
+				name: attacker.country ? `${attacker.address} (${attacker.country})` : attacker.address,
+				detail: verdict(attacker),
+				figures: [format(attacker.blocked), format(attacker.permitted), format(attacker.succeeded)],
+			})),
+		},
+		{
+			title: "Failing sites",
+			intro: "Sites where at least 5% of permitted requests ended in a server error.",
+			columns: ["Site", "Errors", "Share"],
+			rows: report.failingSites.slice(0, 10).map(({ host, status, count, share: part }) => ({
+				name: host,
+				detail: `Mostly ${status}: ${SERVER_ERRORS[status] ?? "your server or Worker reported an error"}`,
+				figures: [format(count), share(part, 1)],
+			})),
+		},
+		{
+			title: "Settings to fix",
+			intro: `From Cloudflare Security Center, plus each zone's encryption mode.${report.suggestions > 0 ? ` Another ${plural(report.suggestions, "item")} there are only suggestions.` : ""} Dismiss a Security Center finding there to hide it here.`,
+			columns: ["Finding", "Severity", "Found"],
+			rows: report.findings.map(({ title, advice, severity, subjects, added }) => ({
+				name: title,
+				detail: `${advice} Affects ${some(subjects)}.${added > 0 ? ` ${format(added)} new.` : ""}`,
+				figures: [severity, format(subjects.length)],
+			})),
+		},
+		{
+			title: "How permitted requests were answered",
+			columns: ["Response", "Requests", "Share"],
+			rows: [
+				statusRow(2, "Answered normally (2xx)"),
+				statusRow(3, "Redirected or unchanged (3xx)"),
+				statusRow(4, "Not found or refused by the site (4xx)"),
+				statusRow(5, "Server error (5xx)"),
+			],
+		},
+		{ title: "Busiest sites", columns: ["Site", "Permitted"], rows: counts(report.permitted.hosts) },
+		{
+			title: "Busiest visitors",
+			columns: ["Address", "Permitted"],
+			rows: report.permitted.addresses.map(({ key, country, count, own }) => ({
+				name: `${key}${country ? ` (${country})` : ""}`,
+				detail: own ? "Your network" : undefined,
+				figures: [format(count)],
+			})),
+		},
+		{ title: "Visitor countries", columns: ["Country", "Permitted"], rows: counts(report.permitted.countries, countryName) },
+		{
+			title: "Rules that stopped the most",
+			intro: report.rulesPartial ? "Some busy zones had more events than the report reads, so their newest events are counted here." : undefined,
 			columns: ["Rule", "Events"],
 			rows: report.rules.map((rule) => ({
 				name: rule.rule,
-				detail: `${sourceName(rule.source)}, ${rule.zone}`,
+				detail: `${sourceName(rule.source)}, on ${some(rule.zones)}`,
 				figures: [format(rule.count)],
 			})),
 		},
-		{ title: "Top source addresses", columns: ["Address", "Events"], rows: ranked(report.addresses, (address) => address) },
-		{ title: "Top countries", columns: ["Country", "Events"], rows: ranked(report.countries, countryName) },
-		{ title: "Most targeted hosts", columns: ["Host", "Events"], rows: ranked(report.hosts, (host) => host || "Unknown") },
+		{ title: "Most attacked sites", columns: ["Site", "Stopped"], rows: counts(report.stopped.hosts) },
+		{ title: "Where attacks came from", columns: ["Country", "Stopped"], rows: counts(report.stopped.countries, countryName) },
 	].filter((table) => table.rows.length > 0);
-
-	const notes: string[] = [];
-	if (quiet.length > 0) notes.push(`Nothing blocked or challenged in either period: ${quiet.join(", ")}.`);
-	if (current.partial || previous.partial) {
-		notes.push("Figures marked + are too low, because that zone had more events than the report reads. Only the newest were counted.");
-	}
-	notes.push("Tables count blocked and challenged events. One request can cause more than one event, and Cloudflare estimates counts for busy zones.");
 
 	return {
 		period: `${date.format(report.period.start)} to ${date.format(report.period.end)} (${timeZone})`,
 		summary,
-		problems: report.failures.map(({ zones, reason }) => `${zones.join(", ")} could not be read: ${explain(reason)}`),
+		attention: report.attention.map((item) => attentionText(item, timeZone)),
+		problems: report.problems,
 		tables,
-		notes,
-		headline: blocked + (trend ? ` (${trend})` : ""),
+		notes: ["Stopped means blocked or challenged. Cloudflare estimates counts for busy zones, so figures can differ slightly from its dashboard."],
+		headline:
+			(report.attention.length > 0 ? `${format(report.attention.length)} to check${added > 0 ? ` (${format(added)} new)` : ""}, ` : "") +
+			`${format(current.blocked)} blocked${blocks ? ` (${blocks})` : ""}`,
 	};
+}
+
+function attentionText({ text, isNew, openSince }: AttentionItem, timeZone: string): string {
+	if (isNew) return `New: ${text}`;
+	if (!openSince) return text;
+	return `${text} Open since ${new Intl.DateTimeFormat("en-AU", { timeZone, dateStyle: "medium" }).format(openSince)}.`;
+}
+
+function verdict({ intel }: Attacker): string {
+	if (!intel) return "";
+	const findings = intel.findings.join("; ");
+	return [intel.network, findings].filter(Boolean).join(". ");
 }
 
 export function renderReport(report: Report, timeZone: string): Message {
 	const content = describe(report, timeZone);
-	const failed = report.failures.reduce((total, failure) => total + failure.zones.length, 0);
 	return {
-		subject:
-			`Cloudflare security report: ${content.headline}` + (failed ? `, ${plural(failed, "zone")} not read` : ""),
+		subject: `Cloudflare security report: ${content.headline}${content.problems.length > 0 ? ", some checks failed" : ""}`,
 		text: renderText(content),
 		html: page(renderHtml(content)),
 	};
@@ -162,33 +252,37 @@ export function renderFailure(error: unknown): Message {
 }
 
 type Content = ReturnType<typeof describe>;
+const ALL_CLEAR = "Nothing stood out.";
 
 function renderText(content: Content): string {
-	const lines = ["CLOUDFLARE SECURITY REPORT", content.period, "", ...content.summary];
-	if (content.problems.length > 0) lines.push("", ...content.problems.map((problem) => `PROBLEM: ${problem}`));
+	const lines = ["CLOUDFLARE SECURITY REPORT", content.period, "", ...content.summary, "", "NEEDS ATTENTION"];
+	lines.push(...(content.attention.length > 0 ? content.attention.map((item) => `- ${item}`) : [ALL_CLEAR]));
+	if (content.problems.length > 0) lines.push("", "NOT CHECKED", ...content.problems.map((problem) => `- ${problem}`));
 	for (const table of content.tables) {
 		lines.push("", table.title.toUpperCase());
+		if (table.intro) lines.push(table.intro);
 		for (const { name, detail, figures } of table.rows) {
-			const label = detail ? `${name} (${detail})` : name;
 			const values = figures.length === 1 ? figures[0] : figures.map((figure, index) => `${table.columns[index + 1]} ${figure}`).join(", ");
-			lines.push(`- ${label}: ${values}`);
+			lines.push(`- ${name}: ${values}`);
+			if (detail) lines.push(`  ${detail}`);
 		}
 	}
 	lines.push("", ...content.notes);
 	return `${lines.join("\n")}\n`;
 }
 
-// Email clients ignore most stylesheets, so styles are set on each element.
+// Email clients ignore most stylesheets, so styles are set on each element. Cells keep
+// theirs short, because Gmail cuts off messages over 102 KB.
 const FONT = "font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif";
 const H1 = "margin:0 0 4px;font-size:22px;line-height:1.3;color:#191919";
 const H2 = "margin:28px 0 8px;font-size:16px;line-height:1.3;color:#191919";
 const P = "margin:0 0 8px;font-size:15px;line-height:1.5;color:#191919";
 const SMALL = "margin:0 0 8px;font-size:13px;line-height:1.5;color:#595959";
-// Outlook does not pass the page font into tables, so cells repeat it.
-const CELL = `${FONT};padding:8px 0;border-bottom:1px solid #e3e3e3;font-size:14px;line-height:1.4;vertical-align:top;color:#191919`;
-const NAME_CELL = `${CELL};text-align:left;overflow-wrap:anywhere`;
-const FIGURE_CELL = `${CELL};padding-left:16px;text-align:right;white-space:nowrap`;
-const HEADING = ";font-size:13px;font-weight:600;color:#595959";
+// Outlook does not pass the page font into tables, so each table repeats it.
+const TABLE = `width:100%;border-collapse:collapse;${FONT};font-size:14px;line-height:1.4;color:#191919`;
+const NAME_CELL = "padding:8px 0;border-bottom:1px solid #e3e3e3;overflow-wrap:anywhere";
+const FIGURE_CELL = "padding:8px 0 8px 14px;border-bottom:1px solid #e3e3e3;white-space:nowrap";
+const MUTED = "font-size:13px;color:#595959";
 
 // Rule names, hostnames and addresses all come from outside, so every value is escaped.
 export function escape(value: string): string {
@@ -197,30 +291,37 @@ export function escape(value: string): string {
 
 function renderHtml(content: Content): string {
 	const paragraphs = (style: string, values: string[]) => values.map((value) => `<p style="${style}">${escape(value)}</p>`).join("");
-	const problems = content.problems.length
-		? `<div style="margin:16px 0;padding:12px 16px 4px;border-left:4px solid #dc3c3d;background:#fdf1f1">${paragraphs(P, content.problems)}</div>`
-		: "";
+	const box = (title: string, items: string[], border: string, background: string) =>
+		`<div style="margin:16px 0;padding:12px 16px 6px;border-left:4px solid ${border};background:${background}">` +
+		`<p style="${P};font-weight:600">${title}</p>${paragraphs(P, items)}</div>`;
 	return [
 		`<h1 style="${H1}">Cloudflare security report</h1>`,
 		paragraphs(`${SMALL};margin-bottom:20px`, [content.period]),
 		paragraphs(`${P};font-size:17px`, content.summary),
-		problems,
+		content.attention.length > 0
+			? box("Needs attention", content.attention, "#dc3c3d", "#fdf1f1")
+			: box("Needs attention", [ALL_CLEAR], "#0aac23", "#eff9f0"),
+		content.problems.length > 0 ? box("Not checked", content.problems, "#b87b00", "#fdf6e7") : "",
 		...content.tables.map(renderTable),
 		`<div style="margin-top:28px">${paragraphs(SMALL, content.notes)}</div>`,
 	].join("");
 }
 
-function renderTable(table: Table): string {
-	const [name, ...figures] = table.columns;
+function renderTable({ title, intro, columns, rows }: Table): string {
+	const [name, ...figures] = columns;
 	const heading =
-		`<th style="${NAME_CELL}${HEADING}">${name}</th>` +
-		figures.map((figure) => `<th style="${FIGURE_CELL}${HEADING}">${figure}</th>`).join("");
-	const rows = table.rows.map(({ name, detail, figures }) => {
-		const second = detail ? `<br><span style="font-size:13px;color:#595959">${escape(detail)}</span>` : "";
-		const cells = figures.map((figure) => `<td style="${FIGURE_CELL}">${escape(figure)}</td>`).join("");
-		return `<tr><td style="${NAME_CELL}">${escape(name)}${second}</td>${cells}</tr>`;
+		`<th align="left" style="${NAME_CELL};${MUTED}">${name}</th>` +
+		figures.map((figure) => `<th align="right" style="${FIGURE_CELL};${MUTED}">${figure}</th>`).join("");
+	const body = rows.map(({ name, detail, figures }) => {
+		const second = detail ? `<br><span style="${MUTED}">${escape(detail)}</span>` : "";
+		const cells = figures.map((figure) => `<td align="right" valign="top" style="${FIGURE_CELL}">${escape(figure)}</td>`).join("");
+		return `<tr><td valign="top" style="${NAME_CELL}">${escape(name)}${second}</td>${cells}</tr>`;
 	});
-	return `<h2 style="${H2}">${table.title}</h2><table style="width:100%;border-collapse:collapse"><tr>${heading}</tr>${rows.join("")}</table>`;
+	return (
+		`<h2 style="${H2}">${title}</h2>` +
+		(intro ? `<p style="${SMALL}">${escape(intro)}</p>` : "") +
+		`<table style="${TABLE}"><tr>${heading}</tr>${body.join("")}</table>`
+	);
 }
 
 function page(body: string): string {

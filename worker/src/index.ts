@@ -1,4 +1,4 @@
-import { BlockList, isIP } from "node:net";
+import { addressMatcher } from "./addresses.ts";
 import { escape, type Message, renderFailure, renderReport } from "./render.ts";
 import { buildReport } from "./report.ts";
 
@@ -13,7 +13,7 @@ export default {
 		// Cloudflare sets this header itself, so visitors cannot fake it.
 		const address = request.headers.get("CF-Connecting-IP") ?? "";
 		try {
-			if (!isAllowed(address, env.ALLOWED_IPS)) {
+			if (!addressMatcher(env.ALLOWED_IPS)(address)) {
 				return page(`Not allowed. Your IP address is ${escape(address || "unknown")}.`, 403);
 			}
 		} catch (error) {
@@ -47,10 +47,21 @@ const SEND_BUTTON =
 	'<form method="post" action="/send" style="max-width:640px;margin:24px auto 0"><button style="font:inherit;font-size:14px;padding:8px 14px">Email this report now</button></form>';
 
 async function createReport(env: Env, now: Date): Promise<Message> {
-	const hours = wholeNumber("REPORT_HOURS", env.REPORT_HOURS, 1, 360);
-	const maxEvents = wholeNumber("MAX_EVENTS", env.MAX_EVENTS, 100, 1_000_000);
-	const report = await buildReport(env.CF_API_TOKEN, hours, maxEvents, now);
-	for (const failure of report.failures) logError(`could not read ${failure.zones.join(", ")}`, failure.reason);
+	const report = await buildReport(
+		{
+			token: env.CF_API_TOKEN,
+			hours: wholeNumber("REPORT_HOURS", env.REPORT_HOURS, 1, 360),
+			maxEvents: wholeNumber("MAX_EVENTS", env.MAX_EVENTS, 100, 1_000_000),
+			isOwn: addressMatcher(env.ALLOWED_IPS),
+			intel: {
+				abuseIpDbKey: env.ABUSEIPDB_API_KEY,
+				shodanKey: env.SHODAN_API_KEY,
+				custom: { name: env.INTEL_NAME, url: env.INTEL_URL, key: env.INTEL_KEY },
+			},
+		},
+		now,
+	);
+	for (const problem of report.problems) logError("check failed", problem);
 	return renderReport(report, env.TIME_ZONE);
 }
 
@@ -70,33 +81,12 @@ async function sendReport(env: Env, now: Date): Promise<void> {
 		message = renderFailure(error);
 	}
 	await env.EMAIL.send({
-		to: env.EMAIL_TO.split(",").map((address) => address.trim()),
+		to: env.EMAIL_TO.split(",").map((address) => address.trim()).filter(Boolean),
 		from: { email: env.EMAIL_FROM, name: "Cloudflare security report" },
 		...message,
 	});
 	// Still fail, so the run also shows as an error in the Cloudflare dashboard.
 	if (failure) throw failure;
-}
-
-/**
- * Checks an address against ALLOWED_IPS, a comma-separated list of addresses and
- * ranges. An empty list allows nobody.
- */
-function isAllowed(address: string, allowedIps: string): boolean {
-	const allowed = new BlockList();
-	for (const entry of allowedIps.split(",").map((part) => part.trim())) {
-		if (!entry) continue;
-		const [ip = "", size, ...rest] = entry.split("/");
-		const version = isIP(ip);
-		const longest = version === 6 ? 128 : 32;
-		// Checked strictly: reading "203.0.113.7/" as "/0" would let everyone in.
-		if (!version || rest.length > 0 || (size !== undefined && !(/^\d+$/.test(size) && Number(size) <= longest))) {
-			throw new Error(`"${entry}" in ALLOWED_IPS is not an IP address or range`);
-		}
-		allowed.addSubnet(ip, size === undefined ? longest : Number(size), version === 6 ? "ipv6" : "ipv4");
-	}
-	const version = isIP(address);
-	return version !== 0 && allowed.check(address, version === 6 ? "ipv6" : "ipv4");
 }
 
 function page(body: string, status = 200): Response {

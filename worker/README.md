@@ -1,13 +1,16 @@
 # cloudflare-waf-report
 
-A small Cloudflare Worker that emails you a daily summary of what Cloudflare blocked and challenged across your zones. It runs entirely on Cloudflare, so there is no server to look after, and it works for zones on every plan, **including Free**.
+A small Cloudflare Worker that emails you a daily security report covering every zone in your Cloudflare account. It runs entirely on Cloudflare, so there is no server to look after, and it works for zones on every plan, **including Free**.
 
 Each report shows:
 
-- how many requests were blocked and challenged, and how that compares with the day before
-- the same figures for each zone
-- the rules, source IP addresses, countries and hosts behind the most events
-- any zone that could not be read, and why
+- **What needs attention**, at the top, with new problems first: exposed files, DNS records someone could take over, unencrypted traffic, failing sites, and blocked addresses that also got in
+- **Traffic**: total requests, how many were permitted, blocked and challenged, and how that compares with the day before, for each zone
+- **Most-blocked addresses**: what threat intelligence says about them, and how many of their other requests were let in
+- **Settings to fix**, from Cloudflare Security Center and each zone's encryption mode, with what to do about each one
+- **What was permitted**: responses, busiest sites, busiest visitors and countries
+- **What was stopped**: rules, most attacked sites and countries
+- **Anything that could not be checked**, and why
 
 You can also open the same report in a browser, from IP addresses you choose.
 
@@ -21,19 +24,24 @@ You need [Node.js](https://nodejs.org) 22 or later and a domain on Cloudflare to
 
 2. **Verify the address that will receive reports.** Go to **Compute > Email Service > Email Routing > Destination Addresses**, add your address, and click the link you are sent. Email to a [verified address](https://developers.cloudflare.com/email-service/configuration/destination-addresses/) is free on every plan. Sending to anyone else needs the Workers Paid plan.
 
-3. **Create a read-only API token** at [API Tokens](https://dash.cloudflare.com/profile/api-tokens), with these permissions on all zones:
+3. **Create a read-only API token** at [API Tokens](https://dash.cloudflare.com/profile/api-tokens). Give it these permissions, on all zones and on your account:
 
-   | Scope | Permission | Access |
-   | --- | --- | --- |
-   | Zone | Zone | Read |
-   | Zone | Analytics | Read |
+   | Scope | Permission | Access | Used for |
+   | --- | --- | --- | --- |
+   | Zone | Zone | Read | Finding your zones |
+   | Zone | Analytics | Read | Traffic and firewall events |
+   | Zone | Zone Settings | Read | Checking the encryption mode |
+   | Zone | Zone Security Center Insights | Read | Settings to fix |
+   | Account | Account Security Center Insights | Read | Settings to fix |
+
+   Only the first two are essential. Without the others, the report lists what it could not check.
 
 4. **Deploy it:**
 
    ```sh
    cd worker
    npm install
-   cp .env.example .env     # then fill in all four values
+   cp .env.example .env     # then fill it in
    npx cf auth login
    npm run deploy
    ```
@@ -46,18 +54,18 @@ A new schedule can take up to 15 minutes to become active.
 
 ## Settings
 
-These are in `cloudflare.config.ts`. Run `npm run deploy` after changing them.
+These are in `cloudflare.config.ts`. Run `npm run deploy` after changing them. To leave the file alone, set environment variables with the same names when you deploy, such as `TIME_ZONE=Australia/Sydney npm run deploy`. This works for all of them except `schedule`.
 
 | Setting | Default | Notes |
 | --- | --- | --- |
 | `schedule` | `0 21 * * *` | When to send, as a cron expression in UTC |
 | `REPORT_HOURS` | `24` | How many hours each report covers, up to 360 |
 | `TIME_ZONE` | `UTC` | Time zone for dates in the report, such as `Australia/Sydney` |
-| `MAX_EVENTS` | `3000` | How many events to read from Free zones in each report. See [Good to know](#good-to-know) |
+| `MAX_EVENTS` | `3000` | How many firewall events to read from Free zones. See [Good to know](#good-to-know) |
 
 For a weekly report, set `schedule` to `0 21 * * 1` and `REPORT_HOURS` to `168`.
 
-The private values are in `.env`: `CF_API_TOKEN`, `EMAIL_FROM`, `EMAIL_TO` and `ALLOWED_IPS`. Separate several `EMAIL_TO` addresses with commas. Run `npm run deploy` after changing these too.
+The private values are in `.env`, which explains each one. Separate several `EMAIL_TO` addresses with commas. Run `npm run deploy` after changing these too.
 
 You can also send a report from the command line, from an allowed address:
 
@@ -78,10 +86,39 @@ ALLOWED_IPS=203.0.113.7,198.51.100.0/24,2001:db8:1:2::/64
 - Home connections can change IP address. If the page stops opening, it shows your new address so you can update the list.
 - Leave `ALLOWED_IPS` empty to turn the page off. Reports are still emailed.
 
+### Threat intelligence
+
+Each service is optional. Set its values in `.env` to turn it on.
+
+| Service | Settings | What it adds |
+| --- | --- | --- |
+| [AbuseIPDB](https://www.abuseipdb.com) | `ABUSEIPDB_API_KEY` | Abuse score, number of reports, network owner |
+| [Shodan](https://www.shodan.io) | `SHODAN_API_KEY` | Network owner, open ports, and tags such as VPN or compromised |
+| Your own | `INTEL_NAME`, `INTEL_URL`, `INTEL_KEY` | Your verdict on each address |
+
+The report looks up the 15 addresses that Cloudflare blocked most. An address counts as hostile when AbuseIPDB scores it 75% or more, Shodan tags it as compromised or running malware, or your own service calls it malicious.
+
+**Privacy.** AbuseIPDB and Shodan are only sent addresses that Cloudflare blocked at least 10 times in the period. Your own addresses (`ALLOWED_IPS`) are never sent anywhere. Ordinary visitors are only checked against your own service, up to 100 of the busiest.
+
+#### Your own lookup service
+
+The Worker sends one `POST` request to `INTEL_URL`, with `INTEL_KEY` as a bearer token:
+
+```json
+{ "observables": [{ "type": "ipv4", "value": "203.0.113.7" }], "include": ["reputation", "network"] }
+```
+
+It expects this reply. `classification` is `malicious`, `suspicious`, `benign` or `unknown`:
+
+```json
+{ "results": [{ "input": "203.0.113.7", "reputation": { "classification": "malicious" }, "network": { "as_org": "Example Hosting" } }] }
+```
+
 ## Good to know
 
-- **Busy Free zones are only partly counted.** Free zones have no dataset with ready-made counts, so the Worker reads their events one at a time. `MAX_EVENTS` is shared between all your Free zones and both periods, so with 3 Free zones the default reads the newest 500 events from each zone for each period. Past that, the figure is marked with a `+` and the report says so. Zones on Pro and higher are always counted in full.
-- **The Workers Free plan suits up to about 48 zones.** It allows [50 outgoing requests and 10 ms of CPU time](https://developers.cloudflare.com/workers/platform/limits/) per run, and each zone takes one request. The default `MAX_EVENTS` is set low to stay within the CPU time. On the Workers Paid plan you can raise it to `100000`.
+- **The Workers Free plan suits about 12 zones.** It allows [50 outgoing requests and 10 ms of CPU time](https://developers.cloudflare.com/workers/platform/limits/) per run. Each zone takes between 2 and 3 requests, and each threat intelligence service takes up to 15. With more zones, use the Workers Paid plan.
+- **Rule counts can be partial on busy Free zones.** Cloudflare has no ready-made counts of rules for Free zones, so the Worker reads their newest events one at a time, up to `MAX_EVENTS` shared between them. The report says when it ran out. Every other figure is complete. On Workers Paid you can raise `MAX_EVENTS` to `100000`.
+- **Exposed files are a prompt to check, not proof.** The report looks for paths that attackers commonly try, such as `/.env`, where a site answered with something other than a web page.
 - **Figures can differ slightly from the dashboard.** Cloudflare samples busy zones and estimates the totals. One request can also cause several events.
 - **If a report cannot be produced, you get an email saying why.** If no email arrives at all, check the Worker's logs in the Cloudflare dashboard. The usual cause is `EMAIL_FROM` being on a domain that is not set up for sending.
 

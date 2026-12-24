@@ -8,6 +8,7 @@ Each report shows:
 - **Traffic**: total requests, how many were permitted, blocked and challenged, and how that compares with the day before, for each zone
 - **Most-blocked addresses**: what threat intelligence says about them, and how many of their other requests were let in
 - **Settings to fix**, from Cloudflare Security Center and each zone's encryption mode, with what to do about each one
+- **Firewall changes**: blocks and rules that were added, changed or removed. Lost protection is also raised at the top
 - **What was permitted**: responses, busiest sites, busiest visitors and countries
 - **What was stopped**: rules, most attacked sites and countries
 - **Anything that could not be checked**, and why

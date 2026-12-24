@@ -69,7 +69,8 @@ const problem = (message: string) => ({ data: null, errors: [{ message }] });
 const abuse = (abuseConfidenceScore: number, totalReports = 2431) => () =>
 	Response.json({ data: { abuseConfidenceScore, totalReports, isp: "Bad Hosting Ltd", isTor: false } });
 
-beforeEach(() => {
+beforeEach(async () => {
+	for (const table of ["reports", "firewall_changes", "firewall_state"]) await env.HISTORY.exec(`DROP TABLE IF EXISTS ${table}`);
 	zones = [
 		{ id: "paid", name: "shop.example", plan: { id: "pro" }, account: { id: "acc" } },
 		{ id: "free", name: "free.example", plan: { id: FREE }, account: { id: "acc" } },
@@ -454,6 +455,97 @@ describe("when something cannot be read", () => {
 	});
 });
 
+describe("firewall changes in the email", () => {
+	const DAY = 86_400_000;
+	const ipRule = (id: string, value: string, more: Json = {}) => ({ id, mode: "block", configuration: { target: "ip", value }, notes: "Seen attacking.", paused: false, created_on: "2026-12-24T03:00:00Z", scope: { type: "zone" }, ...more });
+	const custom = (more: Json = {}) => ({ id: "c1", ref: "c1", description: "Block scanners", action: "block", enabled: true, expression: 'http.request.headers["x-key"][0] ne "s3cret"', last_updated: "2026-11-01T00:00:00Z", ...more });
+	const run = async (day: number) => {
+		await worker.scheduled({ scheduledTime: NOW.getTime() + day * DAY, cron: "", noRetry() {} } as ScheduledController, testEnv());
+		return send.mock.calls.at(-1)![0] as { subject: string; text: string; html: string };
+	};
+	const section = (text: string) => text.slice(text.indexOf("FIREWALL CHANGES"), text.indexOf("HOW PERMITTED"));
+	beforeEach(() => {
+		zoneRules = { "free http_request_firewall_custom": [custom()] };
+	});
+
+	it("lists changes from the report's period once, joining the same change on several zones", async () => {
+		zoneBlocks = { paid: [ipRule("p", ATTACKER), ipRule("old", "198.51.100.1", { created_on: "2025-01-01T00:00:00Z" })], free: [ipRule("f", ATTACKER)] };
+		const { text, html } = await run(0);
+		expect(section(text)).toContain(`- Added: ${ATTACKER}: 24 Dec, 3:00 am\n  IP rule (block), on all zones. Seen attacking.`);
+		// Older rules, and ones whose age is unknown, were not changed in this period.
+		expect(section(text)).not.toContain("198.51.100.1:");
+		expect(section(text)).not.toContain("Block scanners");
+		expect(html).toContain("Firewall changes</h2>");
+
+		expect(section((await run(1)).text)).toContain("No blocks or firewall rules were added, changed or removed.");
+	});
+
+	it("raises protection that was removed or turned off, without showing a rule's conditions", async () => {
+		blocks = [ipRule("b1", ATTACKER, { scope: { type: "user" } }), ipRule("w1", "198.51.100.5", { mode: "whitelist", scope: { type: "user" } })];
+		await run(0);
+		blocks = [];
+		zoneRules["free http_request_firewall_custom"] = [custom({ enabled: false, expression: 'http.request.headers["x-key"][0] ne "0ther"', last_updated: "2026-12-25T06:00:00Z" })];
+		const { text, html, subject } = await run(1);
+		expect(attention(text)).toContain(`New: Firewall protection was removed: ${ATTACKER}. Check that this was intended.`);
+		expect(attention(text)).toContain("New: Firewall rules were turned off or no longer block: Block scanners.");
+		// Removing an exception does not weaken anything.
+		expect(attention(text)).not.toContain("198.51.100.5");
+		expect(section(text)).toContain(`- Removed: ${ATTACKER}: 25 Dec, 8:55 pm\n  IP rule (block), on all zones`);
+		expect(section(text)).toContain("- Changed: Block scanners: 25 Dec, 6:00 am\n  Custom rule (block), on free.example. Turned off. Edited: conditions");
+		expect(section(text)).toContain("- Removed: 198.51.100.5");
+		expect(subject).toMatch(/\(2 new\)/);
+		for (const secret of ["s3cret", "0ther"]) expect(text + html).not.toContain(secret);
+	});
+
+	it("does not raise a block that was replaced by a wider one", async () => {
+		zoneBlocks = { paid: [ipRule("p", ATTACKER)], free: [ipRule("f", ATTACKER)] };
+		await run(0);
+		zoneBlocks = {};
+		blocks = [ipRule("b1", "198.51.100.0/24", { created_on: "2026-12-25T03:00:00Z", configuration: { target: "ip_range", value: "198.51.100.0/24" }, scope: { type: "user" } })];
+		const { text } = await run(1);
+		expect(attention(text)).not.toContain("protection was removed");
+		expect(section(text)).toContain(`- Removed: ${ATTACKER}`);
+		expect(section(text)).toContain("- Added: 198.51.100.0/24");
+	});
+
+	it("shows changes on the web page without using them up", async () => {
+		blocks = [ipRule("b1", ATTACKER, { scope: { type: "user" } })];
+		await run(0);
+		blocks = [];
+		vi.useFakeTimers({ now: NOW.getTime() + DAY / 2, toFake: ["Date"] });
+		expect(await (await request("/")).text()).toContain(`Removed: ${ATTACKER}`);
+		vi.useRealTimers();
+		expect(section((await run(1)).text)).toContain(`Removed: ${ATTACKER}`);
+	});
+
+	it("still tells you about a change when the report that should have seen it could not", async () => {
+		await run(0);
+		blocks = [ipRule("b1", ATTACKER, { created_on: "2026-12-25T03:00:00Z", scope: { type: "user" } })];
+		refuse = /access_rules/;
+		expect(section((await run(1)).text)).not.toContain(ATTACKER);
+		refuse = null;
+		expect(section((await run(2)).text)).toContain(`Added: ${ATTACKER}: 25 Dec, 3:00 am`);
+	});
+
+	it("says nothing about changes when the firewall could not be read or compared", async () => {
+		refuse = /access_rules|rulesets/;
+		expect((await run(0)).text).not.toContain("FIREWALL CHANGES");
+		refuse = null;
+		const broken = { prepare: () => ({ bind() {} }), batch: async () => { throw new Error("database is full"); } };
+		const { text, subject } = await report({ HISTORY: broken as never });
+		expect(text).not.toContain("FIREWALL CHANGES");
+		expect(text).toContain("Firewall changes could not be tracked: database is full");
+		expect(subject).toContain("some checks failed");
+	});
+
+	it("keeps a long list short", async () => {
+		blocks = Array.from({ length: 40 }, (_, i) => ipRule(`b${i}`, `198.51.100.${i + 100}`, { scope: { type: "user" } }));
+		const { text } = await run(0);
+		expect(section(text).match(/^- Added/gm)).toHaveLength(15);
+		expect(section(text)).toContain("Another 25 changes are in the saved results.");
+	});
+});
+
 describe("saved firewall changes", () => {
 	type Row = Record<"at" | "zone" | "kind" | "change" | "name" | "before" | "after", string>;
 	const DAY = 86_400_000;
@@ -464,8 +556,7 @@ describe("saved firewall changes", () => {
 		(await env.HISTORY.prepare("SELECT * FROM firewall_changes ORDER BY rowid").all<Row>()).results.map(({ before, after, ...rest }) => ({
 			...rest, before: before && JSON.parse(before), after: after && JSON.parse(after),
 		}));
-	beforeEach(async () => {
-		for (const table of ["reports", "firewall_changes", "firewall_state"]) await env.HISTORY.exec(`DROP TABLE IF EXISTS ${table}`);
+	beforeEach(() => {
 		blocks = [ipRule("b1", ATTACKER)];
 		zoneRules = { "free http_request_firewall_custom": [custom("c1")] };
 	});
@@ -549,9 +640,6 @@ describe("saved firewall changes", () => {
 
 describe("saved results", () => {
 	const saved = async () => (await env.HISTORY.prepare("SELECT * FROM reports ORDER BY period_end").all<Record<string, string | number>>()).results;
-	beforeEach(async () => {
-		for (const table of ["reports", "firewall_changes", "firewall_state"]) await env.HISTORY.exec(`DROP TABLE IF EXISTS ${table}`);
-	});
 
 	it("keeps a scheduled report's totals and details", async () => {
 		intel["api.abuseipdb.com"] = abuse(100);

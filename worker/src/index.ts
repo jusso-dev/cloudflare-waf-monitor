@@ -1,7 +1,7 @@
 import { addressMatcher } from "./addresses.ts";
-import { saveFirewallChanges, saveReport } from "./history.ts";
+import { saveReport, trackFirewall } from "./history.ts";
 import { escape, type Message, renderFailure, renderReport } from "./render.ts";
-import { buildReport } from "./report.ts";
+import { addFirewallChanges, buildReport } from "./report.ts";
 
 export default {
 	// Runs on the schedule in cloudflare.config.ts.
@@ -62,15 +62,16 @@ async function createReport(env: Env, now: Date, { save = false } = {}): Promise
 		},
 		now,
 	);
-	if (save) {
-		// A database problem should not cost anyone their report.
+	// A database problem should not cost anyone their report.
+	const attempt = async (what: string, work: () => Promise<void>) => {
 		try {
-			await saveReport(env.HISTORY, report);
-			await saveFirewallChanges(env.HISTORY, report);
+			await work();
 		} catch (error) {
-			report.problems.push(`These results could not be saved for later: ${error instanceof Error ? error.message : String(error)}`);
+			report.problems.push(`${what}: ${error instanceof Error ? error.message : String(error)}`);
 		}
-	}
+	};
+	await attempt("Firewall changes could not be tracked", async () => addFirewallChanges(report, await trackFirewall(env.HISTORY, report, { save })));
+	if (save) await attempt("These results could not be saved for later", () => saveReport(env.HISTORY, report));
 	for (const problem of report.problems) logError("check failed", problem);
 	return renderReport(report, env.TIME_ZONE, env.REPORT_NAME);
 }

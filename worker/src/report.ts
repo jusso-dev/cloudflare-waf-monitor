@@ -21,7 +21,8 @@ import {
 	type Zone,
 } from "./cloudflare.ts";
 import { isDeleted } from "./dns.ts";
-import { type Block, type FirewallRule, readFirewall } from "./firewall.ts";
+import { type Block, type Firewall, readFirewall } from "./firewall.ts";
+import type { FirewallChange } from "./history.ts";
 import { type Intel, type IntelSettings, lookUp } from "./intel.ts";
 import { describeInsight, isSecurityFinding, severityRank } from "./insights.ts";
 
@@ -119,8 +120,10 @@ export interface Report {
 	rulesPartial: boolean;
 	permitted: { hosts: Count[]; addresses: (AddressCount & { own: boolean })[]; countries: Count[] };
 	stopped: { hosts: Count[]; countries: Count[] };
-	/** The firewall's rules now, and which zones and kinds of rule could be read. */
-	firewall: { rules: FirewallRule[]; scopes: string[] };
+	/** The firewall as it is now. */
+	firewall: Firewall;
+	/** Newest first. Missing when there was nothing to compare with. */
+	firewallChanges?: FirewallChange[];
 }
 
 export async function buildReport(settings: ReportSettings, now: Date): Promise<Report> {
@@ -236,6 +239,7 @@ export async function buildReport(settings: ReportSettings, now: Date): Promise<
 		firewall: {
 			rules: firewalls.flatMap(({ rules }) => rules),
 			scopes: firewalls.flatMap(({ scopes }) => scopes),
+			blocks: alreadyBlocked,
 		},
 	};
 }
@@ -323,6 +327,21 @@ function whatNeedsAttention(found: {
 	}
 	for (const finding of urgent.filter(({ added }) => added === 0)) items.push({ text: describe(finding), openSince: finding.since });
 	return items;
+}
+
+/** Adds the firewall changes, and raises any that leave the sites less protected. */
+export function addFirewallChanges(report: Report, changes: FirewallChange[]): void {
+	report.firewallChanges = changes;
+	const names = (weaker: FirewallChange[]) => some([...new Set(weaker.map(({ name }) => name))], 5);
+	const protects = (rule?: { action: string; enabled: boolean }) => !!rule?.enabled && !["whitelist", "skip", "log"].includes(rule.action);
+	// A block can be replaced by a wider one, such as a range or a rule for the whole account.
+	const stillBlocked = (address: string) => report.firewall.blocks.some(({ value }) => value === address || addressMatcher(value)(address));
+	const removed = changes.filter(({ change, before, name }) => change === "removed" && protects(before) && !stillBlocked(name));
+	const weakened = changes.filter(({ change, before, after }) => change === "changed" && protects(before) && !protects(after));
+	const items: string[] = [];
+	if (removed.length > 0) items.push(`Firewall protection was removed: ${names(removed)}. Check that this was intended.`);
+	if (weakened.length > 0) items.push(`Firewall rules were turned off or no longer block: ${names(weakened)}. Check that this was intended.`);
+	report.attention.unshift(...items.map((text) => ({ text, isNew: true })));
 }
 
 /** "a, b, c and 4 more" */

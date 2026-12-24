@@ -80,8 +80,31 @@ interface State {
 	rules: FirewallRule[];
 }
 
-/** Compares the firewall with the last scheduled report, and saves what was added, changed or removed. */
-export async function saveFirewallChanges(db: D1Database, { firewall, period }: Report): Promise<void> {
+/** A rule as it was before or after a change. Other settings depend on the kind of rule. */
+export interface RuleContent {
+	name: string;
+	action: string;
+	enabled: boolean;
+	notes?: string;
+	[setting: string]: unknown;
+}
+
+export interface FirewallChange {
+	at: string;
+	zone: string;
+	kind: string;
+	/** "existing" is a rule that was already there the first time it could be read. */
+	change: "added" | "changed" | "removed" | "existing";
+	name: string;
+	before?: RuleContent;
+	after?: RuleContent;
+}
+
+/**
+ * Finds what changed in the firewall during the report's period. With save, it also records
+ * the changes since the last scheduled report, and the firewall as it is now.
+ */
+export async function trackFirewall(db: D1Database, { firewall, period }: Report, { save }: { save: boolean }): Promise<FirewallChange[]> {
 	await db.batch([db.prepare(CREATE_CHANGES), db.prepare(CREATE_STATE)]);
 	const saved = await db.prepare("SELECT data FROM firewall_state").first<string>("data");
 	const before: State = saved ? JSON.parse(saved) : { scopes: [], rules: [] };
@@ -90,16 +113,20 @@ export async function saveFirewallChanges(db: D1Database, { firewall, period }: 
 	const seenBefore = new Set(before.scopes);
 	const old = new Map(before.rules.map((rule) => [keyOf(rule), rule]));
 	const current = new Set(firewall.rules.map(keyOf));
-	const changes = [];
+	const changes: FirewallChange[] = [];
+	// Read for the first time, so there was nothing to compare it with.
+	const firstSeen = new Set<FirewallChange>();
 
 	for (const rule of firewall.rules) {
 		const previous = old.get(keyOf(rule));
 		if (!previous) {
 			// Cloudflare says when an IP rule was created, but not the others. The first
 			// time those are read, all that is known is that they already existed.
-			const change = rule.created || seenBefore.has(scopeOf(rule)) ? "added" : "existing";
-			changes.push(describeChange(change, rule, rule.created ?? rule.updated, undefined, rule));
-		} else if (content(previous) !== content(rule)) {
+			const seen = seenBefore.has(scopeOf(rule));
+			const change = describeChange(rule.created || seen ? "added" : "existing", rule, rule.created ?? rule.updated, undefined, rule);
+			changes.push(change);
+			if (!seen) firstSeen.add(change);
+		} else if (JSON.stringify(content(previous)) !== JSON.stringify(content(rule))) {
 			changes.push(describeChange("changed", rule, rule.updated, previous, rule));
 		}
 	}
@@ -111,18 +138,33 @@ export async function saveFirewallChanges(db: D1Database, { firewall, period }: 
 		}
 	}
 
-	const state: State = { scopes: [...new Set([...before.scopes, ...firewall.scopes])], rules: [...unread, ...firewall.rules] };
-	// Saved together, so that a change is never lost or recorded twice.
-	await db.batch([
-		db.prepare(SAVE_CHANGES).bind(JSON.stringify(changes)),
-		db.prepare("INSERT OR REPLACE INTO firewall_state (id, data) VALUES (1, ?)").bind(JSON.stringify(state)),
-	]);
+	const [start, end] = [period.start.toISOString(), period.end.toISOString()];
+	const { results: recorded } = await db
+		.prepare("SELECT * FROM firewall_changes WHERE at > ? AND at <= ?")
+		.bind(start, end)
+		.all<Record<string, string | null>>();
+
+	if (save) {
+		const state: State = { scopes: [...new Set([...before.scopes, ...firewall.scopes])], rules: [...unread, ...firewall.rules] };
+		// Saved together, so that a change is never lost or recorded twice.
+		await db.batch([
+			db.prepare(SAVE_CHANGES).bind(JSON.stringify(changes)),
+			db.prepare("INSERT OR REPLACE INTO firewall_state (id, data) VALUES (1, ?)").bind(JSON.stringify(state)),
+		]);
+	}
+
+	// Anything after the period ends belongs to the next report. Anything before it is only
+	// news if an earlier report had the chance to see it and did not.
+	const found = changes.filter((change) => change.at <= end && (change.at > start || !firstSeen.has(change)));
+	const earlier = recorded.map((row) => ({ ...row, before: parse(row.before), after: parse(row.after) }) as FirewallChange);
+	return [...earlier, ...found].filter(({ change }) => change !== "existing").sort((a, b) => b.at.localeCompare(a.at));
 }
 
 const keyOf = (rule: FirewallRule) => `${scopeOf(rule)}\n${rule.id}`;
-const content = ({ name, action, enabled, settings }: FirewallRule) => JSON.stringify({ name, action, enabled, ...settings });
+// Through JSON and back, which drops settings that are not set.
+const content = ({ name, action, enabled, settings }: FirewallRule): RuleContent => JSON.parse(JSON.stringify({ name, action, enabled, ...settings }));
+const parse = (json: string | null | undefined) => (json ? JSON.parse(json) : undefined);
 
-function describeChange(change: string, { zone, kind, name }: FirewallRule, at: string, before?: FirewallRule, after?: FirewallRule) {
-	const json = (rule?: FirewallRule) => rule && JSON.parse(content(rule));
-	return { at: new Date(at).toISOString(), zone, kind, change, name, before: json(before), after: json(after) };
+function describeChange(change: FirewallChange["change"], { zone, kind, name }: FirewallRule, at: string, before?: FirewallRule, after?: FirewallRule): FirewallChange {
+	return { at: new Date(at).toISOString(), zone, kind, change, name, before: before && content(before), after: after && content(after) };
 }

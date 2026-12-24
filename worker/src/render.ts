@@ -1,6 +1,8 @@
 // Turns a report into an email subject, plain text and HTML.
 
 import type { Totals } from "./cloudflare.ts";
+import { ALL_ZONES } from "./firewall.ts";
+import type { FirewallChange } from "./history.ts";
 import { type Attacker, type AttentionItem, type Report, some } from "./report.ts";
 
 export interface Message {
@@ -93,6 +95,8 @@ interface Table {
 	/** The first column is a name. The rest are figures, aligned right. */
 	columns: string[];
 	rows: { name: string; detail?: string; figures: string[] }[];
+	/** Shown in place of the table when there are no rows. Without it, the title goes too. */
+	empty?: string;
 }
 
 /** The report's content, shared by the text and HTML versions. */
@@ -122,7 +126,7 @@ function describe(report: Report, timeZone: string, name: string) {
 	const services = report.intelServices.join(", ");
 	const added = report.attention.filter(({ isNew }) => isNew).length;
 
-	const tables: Table[] = [
+	const sections: Table[] = [
 		{
 			title: "Zones",
 			columns: ["Zone", "Requests", "Permitted", "Blocked"],
@@ -162,6 +166,7 @@ function describe(report: Report, timeZone: string, name: string) {
 				figures: [format(count), share(part, 1)],
 			})),
 		},
+		...firewallTable(report, timeZone),
 		{
 			title: "Settings to fix",
 			intro: `From Cloudflare Security Center, plus each zone's encryption mode.${report.suggestions > 0 ? ` Another ${plural(report.suggestions, "item")} there are only suggestions.` : ""} Dismiss a Security Center finding there to hide it here.`,
@@ -205,7 +210,8 @@ function describe(report: Report, timeZone: string, name: string) {
 		},
 		{ title: "Most attacked sites", columns: ["Site", "Stopped"], rows: counts(report.stopped.hosts) },
 		{ title: "Where attacks came from", columns: ["Country", "Stopped"], rows: counts(report.stopped.countries, countryName) },
-	].filter((table) => table.rows.length > 0);
+	];
+	const tables = sections.filter((table) => table.rows.length > 0 || table.empty);
 
 	return {
 		title: title(name),
@@ -220,6 +226,64 @@ function describe(report: Report, timeZone: string, name: string) {
 			`${format(current.blocked)} blocked${blocks ? ` (${blocks})` : ""}`,
 	};
 }
+
+const MAX_CHANGES = 15;
+
+function firewallTable({ firewall, firewallChanges, zones }: Report, timeZone: string): Table[] {
+	// With nothing to compare, "no changes" would be a guess.
+	if (!firewallChanges || firewall.scopes.length === 0) return [];
+	// The same change on several zones is shown once.
+	const groups = new Map<string, FirewallChange & { zones: Set<string> }>();
+	for (const change of firewallChanges) {
+		const key = JSON.stringify([change.change, change.kind, change.before, change.after]);
+		const group = groups.get(key) ?? { ...change, zones: new Set() };
+		group.zones.add(change.zone);
+		groups.set(key, group);
+	}
+	const when = new Intl.DateTimeFormat("en-AU", { timeZone, day: "numeric", month: "short", hour: "numeric", minute: "2-digit" });
+	const extra = groups.size - MAX_CHANGES;
+	const intro = [
+		extra > 0 && `Showing the newest ${MAX_CHANGES}. Another ${plural(extra, "change")} ${extra === 1 ? "is" : "are"} in the saved results.`,
+		firewallChanges.some(({ change }) => change === "removed") && "Cloudflare does not say when a rule was deleted, so removals show when this report noticed.",
+	];
+	return [
+		{
+			title: "Firewall changes",
+			intro: intro.filter(Boolean).join(" "),
+			columns: ["Change", "When"],
+			empty: "No blocks or firewall rules were added, changed or removed.",
+			rows: [...groups.values()].slice(0, MAX_CHANGES).map((group) => ({
+				name: `${group.change.charAt(0).toUpperCase()}${group.change.slice(1)}: ${group.name}`,
+				detail: changeDetail(group, zones.length),
+				figures: [when.format(new Date(group.at))],
+			})),
+		},
+	];
+}
+
+function changeDetail({ kind, before, after, zones }: FirewallChange & { zones: Set<string> }, zoneCount: number): string {
+	const rule = (after ?? before)!;
+	const everywhere = zones.has(ALL_ZONES) || (zoneCount > 1 && zones.size >= zoneCount);
+	const where = everywhere ? ALL_ZONES : some([...zones]);
+	const edits: string[] = [];
+	if (before && after) {
+		if (before.enabled !== after.enabled) edits.push(after.enabled ? "Turned on" : "Turned off");
+		if (before.action !== after.action) edits.push(`Action changed from ${before.action} to ${after.action}`);
+		if (before.name !== after.name) edits.push(`Renamed from ${before.name}`);
+		// Named, not shown: a rule's conditions can contain secret values.
+		const others = [...new Set([...Object.keys(before), ...Object.keys(after)])]
+			.filter((key) => !["enabled", "action", "name"].includes(key) && JSON.stringify(before[key]) !== JSON.stringify(after[key]))
+			.map((key) => SETTING_NAMES[key] ?? key);
+		if (others.length > 0) edits.push(`Edited: ${others.join(", ")}`);
+	}
+	return [`${kind} (${rule.action}), on ${where}`, ...edits, rule.notes].filter(Boolean).join(". ");
+}
+
+const SETTING_NAMES: Record<string, string> = {
+	expression: "conditions",
+	ratelimit: "rate limit",
+	action_parameters: "action settings",
+};
 
 function attentionText({ text, isNew, openSince }: AttentionItem, timeZone: string): string {
 	if (isNew) return `New: ${text}`;
@@ -266,6 +330,7 @@ function renderText(content: Content): string {
 	for (const table of content.tables) {
 		lines.push("", table.title.toUpperCase());
 		if (table.intro) lines.push(table.intro);
+		if (table.rows.length === 0 && table.empty) lines.push(table.empty);
 		for (const { name, detail, figures } of table.rows) {
 			const values = figures.length === 1 ? figures[0] : figures.map((figure, index) => `${table.columns[index + 1]} ${figure}`).join(", ");
 			lines.push(`- ${name}: ${values}`);
@@ -312,7 +377,8 @@ function renderHtml(content: Content): string {
 	].join("");
 }
 
-function renderTable({ title, intro, columns, rows }: Table): string {
+function renderTable({ title, intro, columns, rows, empty }: Table): string {
+	if (rows.length === 0) return `<h2 style="${H2}">${title}</h2><p style="${SMALL}">${escape(empty ?? "")}</p>`;
 	const [name, ...figures] = columns;
 	const heading =
 		`<th align="left" style="${NAME_CELL};${MUTED}">${name}</th>` +

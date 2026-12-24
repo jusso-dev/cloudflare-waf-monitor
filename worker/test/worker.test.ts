@@ -54,6 +54,8 @@ let ssl: Record<string, string>;
 let insights: Json[];
 let intel: Record<string, (request: { url: URL; init: RequestInit }) => Response>;
 let refuse: RegExp | null;
+let blocks: Json[];
+let deletedNames: string[];
 let calls: { url: string; query?: string; variables?: Json; body?: Json }[];
 let send: ReturnType<typeof vi.fn>;
 
@@ -81,7 +83,15 @@ beforeEach(() => {
 			: { rules: [{ source: "firewallCustom", description: `Block scanners on ${zone}`, ruleId: "r", sampleInterval: 10 }] };
 	ssl = { paid: "strict", free: "full" };
 	insights = [];
-	intel = {};
+	blocks = [];
+	deletedNames = [];
+	// By default every DNS name still has a record.
+	intel = {
+		"cloudflare-dns.com": ({ url }) => {
+			const gone = deletedNames.includes(url.searchParams.get("name")!);
+			return Response.json(gone ? { Status: 3 } : { Status: 3, Answer: [{ type: 5 }] });
+		},
+	};
 	refuse = null;
 	calls = [];
 	send = vi.fn(async () => ({ messageId: "1" }));
@@ -98,6 +108,7 @@ beforeEach(() => {
 		// One zone per page, to exercise paging.
 		if (url.pathname.endsWith("/zones")) return Response.json({ result: zones.slice(page - 1, page), result_info: { total_pages: zones.length } });
 		if (url.pathname.endsWith("/settings/ssl")) return Response.json({ result: { value: ssl[url.pathname.split("/").at(-3)!] } });
+		if (url.pathname.endsWith("/access_rules/rules")) return Response.json({ result: blocks, result_info: { total_pages: 1 } });
 		if (url.pathname.endsWith("/insights")) return Response.json({ result: { issues: page === 1 ? insights : [], count: insights.length } });
 
 		const ids: string[] = body.variables.zones;
@@ -257,6 +268,41 @@ describe("needs attention", () => {
 		expect(text).toContain("- Something new:");
 		expect(text).not.toContain("rgo smart routing");
 		expect(text).toContain("Another 1 item there are only suggestions.");
+	});
+});
+
+describe("things you have already dealt with", () => {
+	const block = (value: string, target = "ip", more: Json = {}) => ({ configuration: { target, value }, paused: false, created_on: "2026-12-24T03:00:00Z", ...more });
+
+	it("does not suggest blocking an address or range that is already blocked", async () => {
+		intel["api.abuseipdb.com"] = abuse(100);
+		for (const rule of [block(ATTACKER), block("198.51.100.0/24", "ip_range")]) {
+			blocks = [block("ZZ", "country"), rule];
+			const { text } = await report({ ABUSEIPDB_API_KEY: "abuse-key" });
+			expect(attention(text)).not.toContain(ATTACKER);
+			expect(text).toContain(`- ${ATTACKER} (T1): Blocked 900, Let in 100, Succeeded 40\n  Blocked on all zones since 24 Dec 2026. Bad Hosting Ltd. AbuseIPDB 100%`);
+		}
+	});
+
+	it("still suggests it when the block is paused or the list cannot be read", async () => {
+		blocks = [block(ATTACKER, "ip", { paused: true })];
+		expect(attention((await report()).text)).toContain(ATTACKER);
+		blocks = [block(ATTACKER)];
+		refuse = /access_rules/;
+		const { text } = await report();
+		expect(attention(text)).toContain(ATTACKER);
+		expect(text).toContain("Your list of blocked addresses could not be read:");
+	});
+
+	it("drops a takeover warning once the DNS record is deleted, but not if the check fails", async () => {
+		insights = [insight("cname_record_dangling", "deleted.example"), insight("cname_record_dangling", "still-there.example")];
+		deletedNames = ["deleted.example"];
+		const { text } = await report();
+		expect(text).toContain("still-there.example");
+		expect(text).not.toContain("deleted.example");
+
+		intel["cloudflare-dns.com"] = () => new Response("", { status: 500 });
+		expect((await report()).text).toContain("deleted.example");
 	});
 });
 

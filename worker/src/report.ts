@@ -1,7 +1,9 @@
 // Gathers everything the report shows, and works out what needs attention.
 
+import { addressMatcher } from "./addresses.ts";
 import {
 	type AddressCount,
+	type Block,
 	type Count,
 	getPermittedFrom,
 	getRules,
@@ -10,6 +12,7 @@ import {
 	inBatches,
 	type Insight,
 	isFree,
+	listBlocks,
 	listInsights,
 	listZones,
 	type Period,
@@ -18,6 +21,7 @@ import {
 	type Traffic,
 	type Zone,
 } from "./cloudflare.ts";
+import { isDeleted } from "./dns.ts";
 import { type Intel, type IntelSettings, lookUp } from "./intel.ts";
 import { describeInsight, isSecurityFinding, severityRank } from "./insights.ts";
 
@@ -57,6 +61,8 @@ export interface Attacker {
 	permitted: number;
 	succeeded: number;
 	intel?: Intel;
+	/** When it was blocked for every zone, if it has been. */
+	blockedSince?: Date;
 }
 
 export interface FindingGroup {
@@ -126,11 +132,12 @@ export async function buildReport(settings: ReportSettings, now: Date): Promise<
 	const accounts = [...new Set(zones.map((zone) => zone.account.id))];
 	const eventLimit = Math.max(1, Math.floor(settings.maxEvents / Math.max(1, zones.filter(isFree).length)));
 
-	const [traffic, rules, sslModes, insights] = await Promise.all([
+	const [traffic, rules, sslModes, insights, blocks] = await Promise.all([
 		Promise.allSettled(batches.map((batch) => getTraffic(token, batch, period, before))),
 		Promise.allSettled(zones.map((zone) => getRules(token, zone, period, eventLimit))),
 		Promise.allSettled(zones.map((zone) => getSslMode(token, zone))),
 		Promise.allSettled(accounts.map((account) => listInsights(token, account))),
+		Promise.allSettled(accounts.map((account) => listBlocks(token, account))),
 	]);
 
 	const problems = new Problems();
@@ -147,7 +154,8 @@ export async function buildReport(settings: ReportSettings, now: Date): Promise<
 
 	const blocked = combine((t) => t.blockedAddresses).filter(({ key }) => !settings.isOwn(key));
 	const visitors = combine((t) => t.permitted.addresses);
-	const { attackers, services } = await investigate(settings, batches, period, blocked, visitors, problems);
+	const alreadyBlocked = settled(blocks, (reason) => problems.add("Your list of blocked addresses", reason)).flatMap(({ value }) => value);
+	const { attackers, services } = await investigate(settings, batches, period, blocked, visitors, alreadyBlocked, problems);
 
 	const statusClasses = new Map<number, number>();
 	for (const { status, count } of seen.flatMap(({ traffic }) => traffic.statuses)) {
@@ -157,7 +165,9 @@ export async function buildReport(settings: ReportSettings, now: Date): Promise<
 
 	const found = settled(rules, (reason, index) => problems.add("Rules", reason, zones[index]!.name));
 	const modes = settled(sslModes, (reason, index) => problems.add("Encryption mode", reason, zones[index]!.name));
-	const issues = settled(insights, (reason) => problems.add("Security Center", reason)).flatMap(({ value }) => value);
+	const issues = await withoutDeletedRecords(
+		settled(insights, (reason) => problems.add("Security Center", reason)).flatMap(({ value }) => value),
+	);
 	const inMode = (...wanted: string[]) => modes.filter(({ value }) => wanted.includes(value)).map(({ index }) => zones[index]!.name);
 	const findings = groupFindings(issues, period.start, { unencrypted: inMode("flexible", "off"), unchecked: inMode("full") });
 	const hosts = combine((t) => t.permitted.hosts);
@@ -219,6 +229,7 @@ async function investigate(
 	period: Period,
 	blocked: AddressCount[],
 	visitors: AddressCount[],
+	alreadyBlocked: Block[],
 	problems: Problems,
 ): Promise<{ attackers: Attacker[]; services: string[] }> {
 	const top = blocked.filter(({ count }) => count >= MIN_BLOCKS).slice(0, ATTACKERS);
@@ -246,9 +257,12 @@ async function investigate(
 			attacker.succeeded += value.get(attacker.address)?.succeeded ?? 0;
 		}
 	}
-	for (const attacker of attackers) attacker.intel = intel.addresses.get(attacker.address);
-	// The ones that got answers matter most.
-	attackers.sort((a, b) => b.succeeded - a.succeeded || b.blocked - a.blocked);
+	for (const attacker of attackers) {
+		attacker.intel = intel.addresses.get(attacker.address);
+		attacker.blockedSince = alreadyBlocked.find(({ value }) => addressMatcher(value)(attacker.address))?.since;
+	}
+	// The ones that got answers and have not been dealt with matter most.
+	attackers.sort((a, b) => Number(!!a.blockedSince) - Number(!!b.blockedSince) || b.succeeded - a.succeeded || b.blocked - a.blocked);
 	return { attackers, services: intel.services };
 }
 
@@ -267,7 +281,7 @@ function whatNeedsAttention(found: {
 	const items: AttentionItem[] = exposedFiles(found.sensitive).map((text) => ({ text }));
 	for (const finding of urgent.filter(({ added }) => added > 0)) items.push({ text: describe(finding), isNew: true });
 
-	const answered = found.attackers.filter(({ succeeded }) => succeeded > 0);
+	const answered = found.attackers.filter(({ succeeded, blockedSince }) => succeeded > 0 && !blockedSince);
 	const hostile = answered.filter(({ intel }) => intel?.malicious);
 	const others = answered.filter(({ intel }) => !intel?.malicious);
 	const total = (attackers: Attacker[]) => number.format(attackers.reduce((sum, { succeeded }) => sum + succeeded, 0));
@@ -338,6 +352,12 @@ function findFailingSites(errors: Traffic["errors"], hosts: Count[]): FailingSit
 	return [...sites.values()]
 		.filter(({ count, share }) => count >= MIN_SERVER_ERRORS && share >= MIN_ERROR_SHARE)
 		.sort((a, b) => b.share - a.share || b.count - a.count);
+}
+
+/** Drops warnings about DNS records that have since been deleted. */
+async function withoutDeletedRecords(insights: Insight[]): Promise<Insight[]> {
+	const deleted = await Promise.all(insights.map((insight) => insight.issue_class.endsWith("_dangling") && isDeleted(insight.subject)));
+	return insights.filter((_, index) => !deleted[index]);
 }
 
 function groupFindings(insights: Insight[], start: Date, encryption: { unencrypted: string[]; unchecked: string[] }): FindingGroup[] {

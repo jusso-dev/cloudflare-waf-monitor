@@ -143,12 +143,12 @@ function describe(report: Report, timeZone: string) {
 		{
 			title: "Most-blocked addresses",
 			intro:
-				"How many of their requests were blocked, how many were let in, and how many of those got a successful reply." +
+				"How many of their requests were blocked, how many were let in, and how many of those got a successful reply. Addresses you have since blocked are listed last." +
 				(services ? ` Checked against ${services}.` : " No threat intelligence service is set up."),
 			columns: ["Address", "Blocked", "Let in", "Succeeded"],
 			rows: report.attackers.map((attacker) => ({
 				name: attacker.country ? `${attacker.address} (${attacker.country})` : attacker.address,
-				detail: verdict(attacker),
+				detail: verdict(attacker, timeZone),
 				figures: [format(attacker.blocked), format(attacker.permitted), format(attacker.succeeded)],
 			})),
 		},
@@ -223,13 +223,14 @@ function describe(report: Report, timeZone: string) {
 function attentionText({ text, isNew, openSince }: AttentionItem, timeZone: string): string {
 	if (isNew) return `New: ${text}`;
 	if (!openSince) return text;
-	return `${text} Open since ${new Intl.DateTimeFormat("en-AU", { timeZone, dateStyle: "medium" }).format(openSince)}.`;
+	return `${text} Open since ${day(openSince, timeZone)}.`;
 }
 
-function verdict({ intel }: Attacker): string {
-	if (!intel) return "";
-	const findings = intel.findings.join("; ");
-	return [intel.network, findings].filter(Boolean).join(". ");
+const day = (date: Date, timeZone: string) => new Intl.DateTimeFormat("en-AU", { timeZone, dateStyle: "medium" }).format(date);
+
+function verdict({ intel, blockedSince }: Attacker, timeZone: string): string {
+	const status = blockedSince && `Blocked on all zones since ${day(blockedSince, timeZone)}`;
+	return [status, intel?.network, intel?.findings.join("; ")].filter(Boolean).join(". ");
 }
 
 export function renderReport(report: Report, timeZone: string): Message {

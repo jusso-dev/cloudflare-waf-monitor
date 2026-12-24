@@ -37,7 +37,7 @@ export default {
 			}
 		} catch (error) {
 			logError("request failed", error);
-			return page(renderFailure(error).html, 502);
+			return page(renderFailure(error, env.REPORT_NAME).html, 502);
 		}
 		return page("Not found", 404);
 	},
@@ -62,7 +62,7 @@ async function createReport(env: Env, now: Date): Promise<Message> {
 		now,
 	);
 	for (const problem of report.problems) logError("check failed", problem);
-	return renderReport(report, env.TIME_ZONE);
+	return renderReport(report, env.TIME_ZONE, env.REPORT_NAME);
 }
 
 function wholeNumber(name: string, value: string, min: number, max: number): number {
@@ -78,7 +78,7 @@ async function sendReport(env: Env, now: Date): Promise<void> {
 		message = await createReport(env, now);
 	} catch (error) {
 		failure = error;
-		message = renderFailure(error);
+		message = renderFailure(error, env.REPORT_NAME);
 	}
 	await env.EMAIL.send({
 		to: env.EMAIL_TO.split(",").map((address) => address.trim()).filter(Boolean),

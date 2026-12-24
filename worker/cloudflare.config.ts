@@ -3,7 +3,7 @@ import * as entrypoint from "./src/index.ts" with { type: "cf-worker" };
 
 export default defineConfig({
 	worker: {
-		name: "cloudflare-waf-report",
+		name: process.env.WORKER_NAME ?? "cloudflare-waf-report",
 		compatibilityDate: "2026-12-17",
 		compatibilityFlags: ["nodejs_compat"],
 		entrypoint,
@@ -12,11 +12,13 @@ export default defineConfig({
 
 		// When to send the report. Cron times are always UTC: 21:00 UTC is 7 am in
 		// Brisbane. For a weekly report, use "0 21 * * 1" and set REPORT_HOURS to 168.
-		triggers: [triggers.scheduled({ schedule: "0 21 * * *" })],
+		triggers: [triggers.scheduled({ schedule: process.env.SCHEDULE ?? "0 21 * * *" })],
 
 		// To keep your own values out of this file, set environment variables with the
 		// same names when you deploy.
 		env: {
+			// Whose report this is, such as "Example Pty Ltd". Shown in the subject and title.
+			REPORT_NAME: bindings.text(process.env.REPORT_NAME ?? ""),
 			// How many hours each report covers. Cloudflare keeps 31 days of events,
 			// and the report also reads the period before, so the most is 360.
 			REPORT_HOURS: bindings.text(process.env.REPORT_HOURS ?? "24"),

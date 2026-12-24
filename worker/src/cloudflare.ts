@@ -90,11 +90,18 @@ async function request(token: string, path: string, init: RequestInit = {}): Pro
 	}
 }
 
+/** The token works but was not given a permission. Often a choice, so not treated as a failure. */
+export class MissingPermission extends Error {}
+
 async function get<T>(token: string, path: string, permission: string): Promise<T> {
 	const response = await request(token, path);
 	if (!response.ok) {
 		await response.body?.cancel();
-		throw new Error(`Cloudflare refused (HTTP ${response.status}). Check that CF_API_TOKEN is valid and has ${permission}.`);
+		if (response.status === 401 || response.status === 403) {
+			throw new MissingPermission(`the API token does not have ${permission}`);
+		}
+		const hint = response.status < 500 ? ". Check that CF_API_TOKEN is valid" : "";
+		throw new Error(`Cloudflare returned an error (HTTP ${response.status})${hint}`);
 	}
 	return response.json<T>();
 }

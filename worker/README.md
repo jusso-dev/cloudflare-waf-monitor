@@ -55,11 +55,12 @@ A new schedule can take up to 15 minutes to become active.
 
 ## Settings
 
-These are in `cloudflare.config.ts`. Run `npm run deploy` after changing them. To leave the file alone, set environment variables with the same names when you deploy, such as `TIME_ZONE=Australia/Sydney npm run deploy`. This works for all of them except `schedule`.
+These are in `cloudflare.config.ts`. Run `npm run deploy` after changing them. To leave the file alone, set environment variables with the same names when you deploy, such as `TIME_ZONE=Australia/Sydney npm run deploy`. For the schedule, the name is `SCHEDULE`.
 
 | Setting | Default | Notes |
 | --- | --- | --- |
 | `schedule` | `0 21 * * *` | When to send, as a cron expression in UTC |
+| `REPORT_NAME` | empty | Whose report it is. Shown in the subject and title |
 | `REPORT_HOURS` | `24` | How many hours each report covers, up to 360 |
 | `TIME_ZONE` | `UTC` | Time zone for dates in the report, such as `Australia/Sydney` |
 | `MAX_EVENTS` | `3000` | How many firewall events to read from Free zones. See [Good to know](#good-to-know) |
@@ -86,6 +87,17 @@ ALLOWED_IPS=203.0.113.7,198.51.100.0/24,2001:db8:1:2::/64
 - If your connection uses IPv6, allow your whole network (usually a `/64`), because devices change address often.
 - Home connections can change IP address. If the page stops opening, it shows your new address so you can update the list.
 - Leave `ALLOWED_IPS` empty to turn the page off. Reports are still emailed.
+
+### Reporting on more than one account
+
+Deploy a separate copy for each account, each with its own token. Their data stays apart, and each sends its own email. Give every copy its own name, and leave a few minutes between their schedules so that they do not share the rate limits of the threat intelligence services:
+
+```sh
+WORKER_NAME=waf-report-example REPORT_NAME="Example Pty Ltd" SCHEDULE="15 21 * * *" \
+  npx cf deploy --secrets-file .env.example-pty-ltd
+```
+
+Limit each token to one account. A token that can read several will put all of their zones in one report.
 
 ### Threat intelligence
 

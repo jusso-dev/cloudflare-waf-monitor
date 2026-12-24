@@ -410,9 +410,10 @@ describe("when something cannot be read", () => {
 		refuse = /settings\/ssl|insights/;
 		const { text, subject } = await report();
 		expect(text).toContain("9,330 requests");
-		expect(text).toContain("Encryption mode could not be read: Cloudflare refused (HTTP 403). Check that CF_API_TOKEN is valid and has Zone Settings: Read. (shop.example, free.example)");
-		expect(text).toContain("Security Center could not be read:");
-		expect(subject).toContain("some checks failed");
+		expect(text).toContain("Encryption mode could not be read: the API token does not have Zone Settings: Read (shop.example, free.example)");
+		expect(text).toContain("Security Center could not be read: the API token does not have");
+		// Leaving out a permission is a choice, so it does not raise the alarm every day.
+		expect(subject).not.toContain("failed");
 	});
 
 	it("emails the reason and fails the run when there is no traffic data at all", async () => {
@@ -425,6 +426,16 @@ describe("when something cannot be read", () => {
 });
 
 describe("email", () => {
+	it("says whose report it is, so several can be told apart", async () => {
+		const { subject, text, html } = await report({ REPORT_NAME: "Acme & Co" });
+		expect(subject).toMatch(/^Cloudflare security report for Acme & Co: /);
+		expect(text).toContain("CLOUDFLARE SECURITY REPORT FOR ACME & CO");
+		expect(html).toContain("Cloudflare security report for Acme &#38; Co</h1>");
+		refuse = /zones\?/;
+		await expect(report({ REPORT_NAME: "Acme & Co" })).rejects.toThrow();
+		expect(send.mock.calls.at(-1)![0].subject).toBe("Cloudflare security report for Acme & Co failed");
+	});
+
 	it("still arrives when Cloudflare's API stalls", async () => {
 		vi.stubGlobal("fetch", async (_url: string, init: RequestInit) => {
 			expect(init.signal).toBeInstanceOf(AbortSignal);

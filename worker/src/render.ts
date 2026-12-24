@@ -96,7 +96,7 @@ interface Table {
 }
 
 /** The report's content, shared by the text and HTML versions. */
-function describe(report: Report, timeZone: string) {
+function describe(report: Report, timeZone: string, name: string) {
 	const date = new Intl.DateTimeFormat("en-AU", { timeZone, dateStyle: "medium", timeStyle: "short" });
 	const { current, previous } = report;
 	const length = periodLength(report.hours);
@@ -208,10 +208,11 @@ function describe(report: Report, timeZone: string) {
 	].filter((table) => table.rows.length > 0);
 
 	return {
+		title: title(name),
 		period: `${date.format(report.period.start)} to ${date.format(report.period.end)} (${timeZone})`,
 		summary,
 		attention: report.attention.map((item) => attentionText(item, timeZone)),
-		problems: report.problems,
+		problems: [...report.problems, ...report.notPermitted],
 		tables,
 		notes: ["Stopped means blocked or challenged. Cloudflare estimates counts for busy zones, so figures can differ slightly from its dashboard."],
 		headline:
@@ -233,22 +234,25 @@ function verdict({ intel, blockedSince }: Attacker, timeZone: string): string {
 	return [status, intel?.network, intel?.findings.join("; ")].filter(Boolean).join(". ");
 }
 
-export function renderReport(report: Report, timeZone: string): Message {
-	const content = describe(report, timeZone);
+/** The name tells reports for different accounts apart. */
+const title = (name: string) => `Cloudflare security report${name ? ` for ${name}` : ""}`;
+
+export function renderReport(report: Report, timeZone: string, name: string): Message {
+	const content = describe(report, timeZone, name);
 	return {
-		subject: `Cloudflare security report: ${content.headline}${content.problems.length > 0 ? ", some checks failed" : ""}`,
+		subject: `${content.title}: ${content.headline}${report.problems.length > 0 ? ", some checks failed" : ""}`,
 		text: renderText(content),
 		html: page(renderHtml(content)),
 	};
 }
 
 /** Sent instead of the report when it could not be produced, so silence never looks like good news. */
-export function renderFailure(error: unknown): Message {
+export function renderFailure(error: unknown, name: string): Message {
 	const reason = error instanceof Error ? error.message : String(error);
 	return {
-		subject: "Cloudflare security report failed",
-		text: `Your Cloudflare security report could not be produced.\n\n${reason}\n`,
-		html: page(`<h1 style="${H1}">Your Cloudflare security report could not be produced</h1><p style="${P}">${escape(reason)}</p>`),
+		subject: `${title(name)} failed`,
+		text: `${title(name)} could not be produced.\n\n${reason}\n`,
+		html: page(`<h1 style="${H1}">${escape(title(name))} could not be produced</h1><p style="${P}">${escape(reason)}</p>`),
 	};
 }
 
@@ -256,7 +260,7 @@ type Content = ReturnType<typeof describe>;
 const ALL_CLEAR = "Nothing stood out.";
 
 function renderText(content: Content): string {
-	const lines = ["CLOUDFLARE SECURITY REPORT", content.period, "", ...content.summary, "", "NEEDS ATTENTION"];
+	const lines = [content.title.toUpperCase(), content.period, "", ...content.summary, "", "NEEDS ATTENTION"];
 	lines.push(...(content.attention.length > 0 ? content.attention.map((item) => `- ${item}`) : [ALL_CLEAR]));
 	if (content.problems.length > 0) lines.push("", "NOT CHECKED", ...content.problems.map((problem) => `- ${problem}`));
 	for (const table of content.tables) {
@@ -296,7 +300,7 @@ function renderHtml(content: Content): string {
 		`<div style="margin:16px 0;padding:12px 16px 6px;border-left:4px solid ${border};background:${background}">` +
 		`<p style="${P};font-weight:600">${title}</p>${paragraphs(P, items)}</div>`;
 	return [
-		`<h1 style="${H1}">Cloudflare security report</h1>`,
+		`<h1 style="${H1}">${escape(content.title)}</h1>`,
 		paragraphs(`${SMALL};margin-bottom:20px`, [content.period]),
 		paragraphs(`${P};font-size:17px`, content.summary),
 		content.attention.length > 0

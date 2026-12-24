@@ -15,6 +15,7 @@ import {
 	listBlocks,
 	listInsights,
 	listZones,
+	MissingPermission,
 	type Period,
 	type RuleCount,
 	type Totals,
@@ -99,8 +100,10 @@ export interface Report {
 	hours: number;
 	/** What to look at first, most important first. */
 	attention: AttentionItem[];
-	/** Checks that could not be done, and why. */
+	/** Checks that failed, and why. */
 	problems: string[];
+	/** Checks the API token does not allow. */
+	notPermitted: string[];
 	/** Busiest first. */
 	zones: ReportZone[];
 	current: Totals & { bytes: number };
@@ -183,6 +186,7 @@ export async function buildReport(settings: ReportSettings, now: Date): Promise<
 			sensitive: seen.flatMap(({ traffic }) => traffic.sensitive),
 		}),
 		problems: problems.list(),
+		notPermitted: problems.notPermitted(),
 		zones: seen
 			.map(({ zone, traffic }) => ({
 				name: zone.name,
@@ -432,15 +436,20 @@ function settled<T>(results: PromiseSettledResult<T>[], onFailure: (reason: unkn
 /** Collects failures, grouping zones that failed in the same way. */
 class Problems {
 	private readonly found = new Map<string, string[]>();
+	private readonly missing = new Map<string, string[]>();
 
 	add(what: string, reason?: unknown, zone?: string) {
 		let why = reason === undefined ? "" : reason instanceof Error ? reason.message : String(reason);
 		if (/too many subrequests/i.test(why)) why = "the Workers Free plan allows only 50 outgoing requests per report";
 		const key = why ? `${what} could not be read: ${why}` : what;
-		this.found.set(key, [...(this.found.get(key) ?? []), ...(zone ? [zone] : [])]);
+		const list = reason instanceof MissingPermission ? this.missing : this.found;
+		list.set(key, [...(list.get(key) ?? []), ...(zone ? [zone] : [])]);
 	}
 
-	list(): string[] {
-		return [...this.found].map(([problem, zones]) => (zones.length > 0 ? `${problem} (${some(zones, 10)})` : problem));
+	list = () => this.describe(this.found);
+	notPermitted = () => this.describe(this.missing);
+
+	private describe(problems: Map<string, string[]>): string[] {
+		return [...problems].map(([problem, zones]) => (zones.length > 0 ? `${problem} (${some(zones, 10)})` : problem));
 	}
 }

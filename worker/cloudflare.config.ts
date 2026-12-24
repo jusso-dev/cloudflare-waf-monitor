@@ -5,6 +5,7 @@ export default defineConfig({
 	worker: {
 		name: "cloudflare-waf-report",
 		compatibilityDate: "2026-12-17",
+		compatibilityFlags: ["nodejs_compat"],
 		entrypoint,
 		previewUrls: false,
 		observability: { logs: { enabled: true } },
@@ -30,7 +31,7 @@ export default defineConfig({
 			CF_API_TOKEN: bindings.secret(),
 			EMAIL_FROM: bindings.secret(),
 			EMAIL_TO: bindings.secret(),
-			REPORT_PASSWORD: bindings.secret(),
+			ALLOWED_IPS: bindings.secret(),
 		},
 	},
 });

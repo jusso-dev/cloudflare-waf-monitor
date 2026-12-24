@@ -69,10 +69,10 @@ type Overrides = Partial<Record<keyof Env, string>>;
 const testEnv = (overrides: Overrides = {}) => ({ ...env, EMAIL: { send }, ...overrides }) as unknown as Env;
 const runSchedule = (overrides?: Overrides) =>
 	worker.scheduled({ scheduledTime: NOW.getTime(), cron: "", noRetry() {} } as ScheduledController, testEnv(overrides));
-const request = (path: string, init: RequestInit = {}, password: string | null = "test-password") => {
+const request = (path: string, init: RequestInit = {}, address: string | null = "203.0.113.7", overrides?: Overrides) => {
 	const headers = new Headers(init.headers);
-	if (password !== null) headers.set("Authorization", `Basic ${btoa(`me:${password}`)}`);
-	return worker.fetch(new Request(`https://report.example${path}`, { ...init, headers }) as never, testEnv());
+	if (address !== null) headers.set("CF-Connecting-IP", address);
+	return worker.fetch(new Request(`https://report.example${path}`, { ...init, headers }) as never, testEnv(overrides));
 };
 const sent = () => send.mock.calls[0]![0] as { to: string[]; from: { email: string }; subject: string; text: string; html: string };
 
@@ -199,17 +199,32 @@ describe("scheduled report", () => {
 });
 
 describe("web page", () => {
-	it("asks for the password and calls no API without it", async () => {
-		for (const password of [null, "wrong", ""]) expect((await request("/", {}, password)).status).toBe(401);
+	it("turns away other addresses before calling any API", async () => {
+		for (const address of [null, "", "nonsense", "203.0.113.8", "2001:db8::1"]) {
+			for (const [path, method] of [["/", "GET"], ["/send", "POST"]] as const) {
+				expect((await request(path, { method }, address)).status).toBe(403);
+			}
+		}
 		expect(requests).toEqual([]);
+		expect(send).not.toHaveBeenCalled();
 	});
 
-	it("stays locked when no password is configured", async () => {
-		const response = await worker.fetch(
-			new Request("https://report.example/", { headers: { Authorization: `Basic ${btoa("me:")}` } }) as never,
-			testEnv({ REPORT_PASSWORD: "" }),
-		);
-		expect(response.status).toBe(401);
+	it("accepts single addresses and ranges, IPv4 and IPv6", async () => {
+		const status = async (address: string) =>
+			(await request("/", {}, address, { ALLOWED_IPS: "203.0.113.7, 198.51.100.0/24, 2001:db8:1:2::/64" })).status;
+		for (const address of ["203.0.113.7", "198.51.100.200", "2001:db8:1:2:aaaa::1"]) expect(await status(address)).toBe(200);
+		for (const address of ["203.0.113.70", "198.51.101.1", "2001:db8:1:3::1"]) expect(await status(address)).toBe(403);
+	});
+
+	it("allows nobody when the list is empty", async () => {
+		for (const ALLOWED_IPS of ["", " , "]) expect((await request("/", {}, "203.0.113.7", { ALLOWED_IPS })).status).toBe(403);
+	});
+
+	it("stays closed when an entry is mistyped", async () => {
+		for (const entry of ["203.0.113.7/", "203.0.113.7/33", "203.0.113.7/-1", "203.0.113.7/24/8", "203.0.113", "example.com", "/0"]) {
+			expect((await request("/", {}, "203.0.113.7", { ALLOWED_IPS: `203.0.113.7,${entry}` })).status).toBe(500);
+		}
+		expect(requests).toEqual([]);
 	});
 
 	it("shows a report without sending email", async () => {

@@ -1,4 +1,5 @@
-import { type Message, renderFailure, renderReport } from "./render.ts";
+import { BlockList, isIP } from "node:net";
+import { escape, type Message, renderFailure, renderReport } from "./render.ts";
 import { buildReport } from "./report.ts";
 
 export default {
@@ -9,8 +10,15 @@ export default {
 
 	// GET / shows a fresh report. POST /send emails one now.
 	async fetch(request, env) {
-		if (!(await isAuthorised(request, env.REPORT_PASSWORD))) {
-			return page("Password required", 401, { "WWW-Authenticate": 'Basic realm="Cloudflare security report", charset="UTF-8"' });
+		// Cloudflare sets this header itself, so visitors cannot fake it.
+		const address = request.headers.get("CF-Connecting-IP") ?? "";
+		try {
+			if (!isAllowed(address, env.ALLOWED_IPS)) {
+				return page(`Not allowed. Your IP address is ${escape(address || "unknown")}.`, 403);
+			}
+		} catch (error) {
+			logError("access check failed", error);
+			return page("ALLOWED_IPS is not valid. The Worker's logs say which entry is wrong.", 500);
 		}
 
 		const { pathname, origin } = new URL(request.url);
@@ -20,8 +28,8 @@ export default {
 				return page(html.replace("</body>", `${SEND_BUTTON}</body>`));
 			}
 			if (pathname === "/send" && request.method === "POST") {
-				// Browsers attach the saved password to requests from any site, so
-				// only accept this from the report page itself or a command line.
+				// Any website open in a browser on an allowed network can send requests
+				// here, so only accept this from the report page or a command line.
 				const from = request.headers.get("Origin");
 				if (from && from !== origin) return page("Not allowed", 403);
 				await sendReport(env, new Date());
@@ -70,24 +78,28 @@ async function sendReport(env: Env, now: Date): Promise<void> {
 	if (failure) throw failure;
 }
 
-/** Checks HTTP Basic credentials. Any user name is accepted. */
-async function isAuthorised(request: Request, password: string): Promise<boolean> {
-	if (!password) return false;
-	const [scheme, encoded] = (request.headers.get("Authorization") ?? "").split(" ");
-	if (scheme?.toLowerCase() !== "basic" || !encoded) return false;
-	let credentials: string;
-	try {
-		credentials = new TextDecoder().decode(Uint8Array.from(atob(encoded), (character) => character.charCodeAt(0)));
-	} catch {
-		return false;
+/**
+ * Checks an address against ALLOWED_IPS, a comma-separated list of addresses and
+ * ranges. An empty list allows nobody.
+ */
+function isAllowed(address: string, allowedIps: string): boolean {
+	const allowed = new BlockList();
+	for (const entry of allowedIps.split(",").map((part) => part.trim())) {
+		if (!entry) continue;
+		const [ip = "", size, ...rest] = entry.split("/");
+		const version = isIP(ip);
+		const longest = version === 6 ? 128 : 32;
+		// Checked strictly: reading "203.0.113.7/" as "/0" would let everyone in.
+		if (!version || rest.length > 0 || (size !== undefined && !(/^\d+$/.test(size) && Number(size) <= longest))) {
+			throw new Error(`"${entry}" in ALLOWED_IPS is not an IP address or range`);
+		}
+		allowed.addSubnet(ip, size === undefined ? longest : Number(size), version === 6 ? "ipv6" : "ipv4");
 	}
-	// Comparing hashes keeps the check constant-time whatever the length.
-	const hash = (value: string) => crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
-	const given = credentials.slice(credentials.indexOf(":") + 1);
-	return crypto.subtle.timingSafeEqual(await hash(given), await hash(password));
+	const version = isIP(address);
+	return version !== 0 && allowed.check(address, version === 6 ? "ipv6" : "ipv4");
 }
 
-function page(body: string, status = 200, headers: Record<string, string> = {}): Response {
+function page(body: string, status = 200): Response {
 	return new Response(body, {
 		status,
 		headers: {
@@ -97,7 +109,6 @@ function page(body: string, status = 200, headers: Record<string, string> = {}):
 			// Not "no-referrer": that would blank the Origin header /send relies on.
 			"Referrer-Policy": "same-origin",
 			"X-Content-Type-Options": "nosniff",
-			...headers,
 		},
 	});
 }

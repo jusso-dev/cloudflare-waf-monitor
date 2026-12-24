@@ -12,6 +12,7 @@
 	"devDependencies": {
 		"@cloudflare/vite-plugin": "^2.2.3",
 		"@cloudflare/vitest-plugin": "^1.13.2",
+		"@types/node": "^24.19.5",
 		"cf": "^1.4.0",
 		"typescript": "^7.0.2",
 		"vite": "^8.3.0",

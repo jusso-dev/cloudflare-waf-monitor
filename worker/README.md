@@ -9,7 +9,7 @@ Each report shows:
 - the rules, source IP addresses, countries and hosts behind the most events
 - any zone that could not be read, and why
 
-You can also open the same report in a browser, behind a password.
+You can also open the same report in a browser, from IP addresses you choose.
 
 It sends reports, not alerts. If you want to know about an attack while it is happening, use the [Docker stack](../README.md) in this repository, or run both.
 
@@ -40,7 +40,7 @@ You need [Node.js](https://nodejs.org) 22 or later and a domain on Cloudflare to
 
    This uploads the values in `.env` to Cloudflare as encrypted secrets and prints the address of your Worker.
 
-5. **Check that it works.** Open that address in a browser. Leave the user name empty, or type anything, and enter your `REPORT_PASSWORD`. Then select **Email this report now**.
+5. **Check that it works.** Open that address in a browser and select **Email this report now**. If you see "Not allowed", the page shows your IP address. Add it to `ALLOWED_IPS` in `.env` and deploy again.
 
 A new schedule can take up to 15 minutes to become active.
 
@@ -57,13 +57,26 @@ These are in `cloudflare.config.ts`. Run `npm run deploy` after changing them.
 
 For a weekly report, set `schedule` to `0 21 * * 1` and `REPORT_HOURS` to `168`.
 
-The private values are in `.env`: `CF_API_TOKEN`, `EMAIL_FROM`, `EMAIL_TO` and `REPORT_PASSWORD`. Separate several `EMAIL_TO` addresses with commas.
+The private values are in `.env`: `CF_API_TOKEN`, `EMAIL_FROM`, `EMAIL_TO` and `ALLOWED_IPS`. Separate several `EMAIL_TO` addresses with commas. Run `npm run deploy` after changing these too.
 
-You can also send a report from the command line. This asks for your password:
+You can also send a report from the command line, from an allowed address:
 
 ```sh
-curl -X POST -u report https://YOUR-WORKER-ADDRESS/send
+curl -X POST https://YOUR-WORKER-ADDRESS/send
 ```
+
+### Who can open the page
+
+`ALLOWED_IPS` lists the IP addresses and ranges that can open the report or send it, separated by commas. For example:
+
+```sh
+ALLOWED_IPS=203.0.113.7,198.51.100.0/24,2001:db8:1:2::/64
+```
+
+- There is no password. Anyone on an allowed network can see the report.
+- If your connection uses IPv6, allow your whole network (usually a `/64`), because devices change address often.
+- Home connections can change IP address. If the page stops opening, it shows your new address so you can update the list.
+- Leave `ALLOWED_IPS` empty to turn the page off. Reports are still emailed.
 
 ## Good to know
 
@@ -79,6 +92,8 @@ npm test            # runs in the Workers runtime, with no network access or tok
 npm run typecheck
 npm run dev         # runs locally with the values in .env, and saves emails to files instead of sending them
 ```
+
+To open the page while running locally, add `127.0.0.1` to `ALLOWED_IPS`.
 
 ## Remove it
 

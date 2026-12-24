@@ -11,7 +11,7 @@ export default defineConfig({
 					CF_API_TOKEN: "test-token",
 					EMAIL_FROM: "reports@example.com",
 					EMAIL_TO: "you@example.com",
-					REPORT_PASSWORD: "test-password",
+					ALLOWED_IPS: "203.0.113.7",
 				},
 			},
 		}),

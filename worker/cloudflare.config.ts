@@ -1,9 +1,11 @@
 import { bindings, defineConfig, triggers } from "cf/config";
 import * as entrypoint from "./src/index.ts" with { type: "cf-worker" };
 
+const name = process.env.WORKER_NAME ?? "cloudflare-waf-report";
+
 export default defineConfig({
 	worker: {
-		name: process.env.WORKER_NAME ?? "cloudflare-waf-report",
+		name,
 		compatibilityDate: "2026-12-17",
 		compatibilityFlags: ["nodejs_compat"],
 		entrypoint,
@@ -30,6 +32,8 @@ export default defineConfig({
 			MAX_EVENTS: bindings.text(process.env.MAX_EVENTS ?? "3000"),
 
 			EMAIL: bindings.sendEmail(),
+			// Past results. Created on the first deploy, one database for each Worker.
+			HISTORY: bindings.d1({ name }),
 
 			// Set these in .env. See .env.example.
 			CF_API_TOKEN: bindings.secret(),

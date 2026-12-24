@@ -50,7 +50,7 @@ export interface ReportSettings {
 
 export interface ReportZone {
 	name: string;
-	current: Totals;
+	current: Totals & { bytes: number };
 	previous: Totals;
 	serverErrors: number;
 }

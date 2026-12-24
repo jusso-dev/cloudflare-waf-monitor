@@ -1,11 +1,12 @@
 import { addressMatcher } from "./addresses.ts";
+import { saveReport } from "./history.ts";
 import { escape, type Message, renderFailure, renderReport } from "./render.ts";
 import { buildReport } from "./report.ts";
 
 export default {
 	// Runs on the schedule in cloudflare.config.ts.
 	async scheduled(controller, env) {
-		await sendReport(env, new Date(controller.scheduledTime));
+		await sendReport(env, new Date(controller.scheduledTime), { save: true });
 	},
 
 	// GET / shows a fresh report. POST /send emails one now.
@@ -46,7 +47,7 @@ export default {
 const SEND_BUTTON =
 	'<form method="post" action="/send" style="max-width:640px;margin:24px auto 0"><button style="font:inherit;font-size:14px;padding:8px 14px">Email this report now</button></form>';
 
-async function createReport(env: Env, now: Date): Promise<Message> {
+async function createReport(env: Env, now: Date, { save = false } = {}): Promise<Message> {
 	const report = await buildReport(
 		{
 			token: env.CF_API_TOKEN,
@@ -61,6 +62,12 @@ async function createReport(env: Env, now: Date): Promise<Message> {
 		},
 		now,
 	);
+	if (save) {
+		// A database problem should not cost anyone their report.
+		await saveReport(env.HISTORY, report).catch((error: unknown) => {
+			report.problems.push(`These results could not be saved for later: ${error instanceof Error ? error.message : String(error)}`);
+		});
+	}
 	for (const problem of report.problems) logError("check failed", problem);
 	return renderReport(report, env.TIME_ZONE, env.REPORT_NAME);
 }
@@ -71,11 +78,12 @@ function wholeNumber(name: string, value: string, min: number, max: number): num
 	throw new Error(`${name} must be a whole number from ${min} to ${max}. Change it in cloudflare.config.ts.`);
 }
 
-async function sendReport(env: Env, now: Date): Promise<void> {
+/** Only scheduled reports are saved. Extra ones overlap them, and would be counted twice. */
+async function sendReport(env: Env, now: Date, options?: { save: boolean }): Promise<void> {
 	let message: Message;
 	let failure: unknown;
 	try {
-		message = await createReport(env, now);
+		message = await createReport(env, now, options);
 	} catch (error) {
 		failure = error;
 		message = renderFailure(error, env.REPORT_NAME);

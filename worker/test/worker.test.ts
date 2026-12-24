@@ -1,5 +1,6 @@
 import { env } from "cloudflare:workers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import README from "../README.md?raw";
 import worker from "../src/index.ts";
 
 const FREE = "0feeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
@@ -441,6 +442,74 @@ describe("when something cannot be read", () => {
 		const email = send.mock.calls[0]![0];
 		expect(email.subject).toBe("Cloudflare security report failed");
 		expect(email.text).toContain("not permitted");
+	});
+});
+
+describe("saved results", () => {
+	const saved = async () => (await env.HISTORY.prepare("SELECT * FROM reports ORDER BY period_end").all<Record<string, string | number>>()).results;
+	beforeEach(async () => {
+		await env.HISTORY.exec("DROP TABLE IF EXISTS reports");
+	});
+
+	it("keeps a scheduled report's totals and details", async () => {
+		intel["api.abuseipdb.com"] = abuse(100);
+		insights = [insight("hsts_not_enabled", "a.example")];
+		await report({ ABUSEIPDB_API_KEY: "abuse-key" });
+		const [row, ...others] = await saved();
+		expect(others).toEqual([]);
+		expect(row).toMatchObject({
+			period_start: "2026-12-23T20:55:00.000Z",
+			period_end: "2026-12-24T20:55:00.000Z",
+			requests: 9330, permitted: 8100, blocked: 1200, challenged: 30, bytes: 2_500_005_000,
+		});
+		const data = JSON.parse(String(row!.data));
+		expect(data.zones[0]).toEqual({ name: "shop.example", requests: 9230, blocked: 1200, challenged: 30, bytes: 2_500_000_000, serverErrors: 120 });
+		expect(data.statusClasses).toEqual({ 2: 7100, 4: 900, 5: 100 });
+		expect(data.attackers[0]).toMatchObject({ address: ATTACKER, country: "T1", blocked: 900, permitted: 100, succeeded: 40, malicious: true, network: "Bad Hosting Ltd" });
+		expect(data.findings).toContainEqual({ title: "HSTS is off", severity: "Moderate", count: 1, subjects: ["a.example"], added: 0 });
+		expect(data.failingSites[0]).toMatchObject({ host: "app.shop.example", status: 525, count: 90 });
+	});
+
+	it("does not keep ordinary visitors' addresses or any key", async () => {
+		intel["api.abuseipdb.com"] = abuse(100);
+		await report({ ABUSEIPDB_API_KEY: "abuse-key" });
+		const everything = JSON.stringify(await saved());
+		for (const value of [VISITOR, TRAVELLER, OWN, "abuse-key", "test-token"]) expect(everything).not.toContain(value);
+	});
+
+	it("counts a repeated run once, and adds a row for each day", async () => {
+		await report();
+		await report();
+		expect(await saved()).toHaveLength(1);
+		await worker.scheduled({ scheduledTime: NOW.getTime() + 86_400_000, cron: "", noRetry() {} } as ScheduledController, testEnv());
+		expect(await saved()).toHaveLength(2);
+	});
+
+	it("does not save reports that were viewed or sent by hand", async () => {
+		await report();
+		await env.HISTORY.exec("DELETE FROM reports");
+		await request("/");
+		await request("/send", { method: "POST" });
+		expect(await saved()).toEqual([]);
+	});
+
+	it("still sends the email when saving fails, and says so", async () => {
+		const broken = { prepare: () => ({ bind() {} }), batch: async () => { throw new Error("database is full"); } };
+		const { subject, text } = await report({ HISTORY: broken as never });
+		expect(text).toContain("9,330 requests");
+		expect(text).toContain("These results could not be saved for later: database is full");
+		expect(subject).toContain("some checks failed");
+	});
+
+	it("can be added up with the queries in the README", async () => {
+		await report();
+		await worker.scheduled({ scheduledTime: NOW.getTime() + 86_400_000, cron: "", noRetry() {} } as ScheduledController, testEnv());
+		const queries = [...README.matchAll(/```sql\n([\s\S]*?)```/g)].map(([, sql]) => sql!);
+		expect(queries).toHaveLength(3);
+		const [months, sites, attackers] = await Promise.all(queries.map(async (sql) => (await env.HISTORY.prepare(sql).all()).results));
+		expect(months).toEqual([{ month: "2026-12", days: 2, requests: 18660, permitted: 16200, blocked: 2400 }]);
+		expect(sites![0]).toMatchObject({ site: "shop.example", requests: 18460, blocked: 2400 });
+		expect(attackers![0]).toMatchObject({ address: ATTACKER, days: 2, blocked: 1800, let_in: 200 });
 	});
 });
 

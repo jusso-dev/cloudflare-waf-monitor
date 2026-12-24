@@ -98,9 +98,43 @@ The report lists your weak spots, so it is worth asking people to sign in too. [
 
 People then need to be on an allowed network and signed in. Scheduled emails are not affected, but the `curl` command above stops working, because it cannot sign in.
 
+### Past results
+
+Every scheduled report is also saved to a [D1](https://developers.cloudflare.com/d1/) database, which is created the first time you deploy and has the same name as the Worker. Reports that you view or send by hand are not saved, because they overlap the scheduled ones. Nothing is deleted automatically. A year of daily reports takes up only a few megabytes.
+
+There is one row for each report, with its totals in columns and everything else as JSON in `data`: zones, attackers, findings, failing sites, rules, countries, and what needed attention. Ordinary visitors' IP addresses are not kept.
+
+Run these in the dashboard, under **Storage & databases > D1**, in the database's **Console** tab.
+
+Totals for each month:
+
+```sql
+SELECT substr(period_end, 1, 7) AS month, count(*) AS days,
+	sum(requests) AS requests, sum(permitted) AS permitted, sum(blocked) AS blocked
+FROM reports GROUP BY month ORDER BY month
+```
+
+Busiest sites over the last 30 reports:
+
+```sql
+SELECT zone.value ->> 'name' AS site, sum(zone.value ->> 'requests') AS requests,
+	sum(zone.value ->> 'blocked') AS blocked, sum(zone.value ->> 'serverErrors') AS server_errors
+FROM (SELECT data FROM reports ORDER BY period_end DESC LIMIT 30), json_each(data, '$.zones') AS zone
+GROUP BY site ORDER BY requests DESC
+```
+
+Addresses that keep coming back:
+
+```sql
+SELECT attacker.value ->> 'address' AS address, count(*) AS days,
+	sum(attacker.value ->> 'blocked') AS blocked, sum(attacker.value ->> 'permitted') AS let_in
+FROM reports, json_each(data, '$.attackers') AS attacker
+GROUP BY address ORDER BY days DESC, blocked DESC LIMIT 20
+```
+
 ### Reporting on more than one account
 
-Deploy a separate copy for each account, each with its own token. Their data stays apart, and each sends its own email. Give every copy its own name, and leave a few minutes between their schedules so that they do not share the rate limits of the threat intelligence services:
+Deploy a separate copy for each account, each with its own token. Their data and past results stay apart, and each sends its own email. Give every copy its own name, and leave a few minutes between their schedules so that they do not share the rate limits of the threat intelligence services:
 
 ```sh
 WORKER_NAME=waf-report-example REPORT_NAME="Example Pty Ltd" SCHEDULE="15 21 * * *" \
@@ -158,4 +192,4 @@ To open the page while running locally, add `127.0.0.1` to `ALLOWED_IPS`.
 
 ## Remove it
 
-Delete the `cloudflare-waf-report` Worker in the Cloudflare dashboard, then delete its API token.
+Delete the `cloudflare-waf-report` Worker in the Cloudflare dashboard, then its D1 database and its API token.

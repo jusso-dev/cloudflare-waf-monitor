@@ -33,7 +33,9 @@ You need [Node.js](https://nodejs.org) 22 or later and a domain on Cloudflare to
    | Zone | Zone Settings | Read | Checking the encryption mode |
    | Zone | Zone Security Center Insights | Read | Settings to fix |
    | Account | Account Security Center Insights | Read | Settings to fix |
-   | Account | Account Firewall Access Rules | Read | Recognising addresses you have already blocked. If your login does not offer it, use **Zone > Firewall Services** instead |
+   | Account | Account Firewall Access Rules | Read | Blocks that cover every zone. If your login does not offer it, the next one is enough |
+   | Zone | Firewall Services | Read | Blocks on single zones |
+   | Zone | Zone WAF | Read | Recording changes to firewall rules |
 
    Only the first two are essential. Without the others, the report lists what it could not check.
 
@@ -132,6 +134,21 @@ FROM reports, json_each(data, '$.attackers') AS attacker
 GROUP BY address ORDER BY days DESC, blocked DESC LIMIT 20
 ```
 
+#### Firewall changes
+
+Each scheduled report also compares the firewall with the one before, and saves every difference to `firewall_changes`: IP Access Rules, custom rules, rate limiting rules and managed rulesets that were added, changed or removed.
+
+```sql
+SELECT at, zone, kind, change, name, coalesce(after, before) ->> 'notes' AS notes
+FROM firewall_changes ORDER BY at DESC LIMIT 50
+```
+
+- `before` and `after` hold the full rule as JSON, so you can see exactly what was edited.
+- `at` is when Cloudflare says the change was made. Cloudflare does not say when a rule was deleted, so for those it is when the report noticed.
+- Rules that were there before the first report are marked `existing`. Blocks are marked `added`, with their real date.
+- Changes that were made and undone between two reports are not seen. Neither is who made a change. Cloudflare's audit log has both.
+- Rules are stored as written, so do not put passwords or secret header values in them.
+
 ### Reporting on more than one account
 
 Deploy a separate copy for each account, each with its own token. Their data and past results stay apart, and each sends its own email. Give every copy its own name, and leave a few minutes between their schedules so that they do not share the rate limits of the threat intelligence services:
@@ -173,7 +190,7 @@ It expects this reply. `classification` is `malicious`, `suspicious`, `benign` o
 
 ## Good to know
 
-- **The Workers Free plan suits about 12 zones.** It allows [50 outgoing requests and 10 ms of CPU time](https://developers.cloudflare.com/workers/platform/limits/) per run. Each zone takes between 2 and 3 requests, and each threat intelligence service takes up to 15. With more zones, use the Workers Paid plan.
+- **The Workers Free plan suits about 7 zones.** It allows [50 outgoing requests and 10 ms of CPU time](https://developers.cloudflare.com/workers/platform/limits/) per run. Each zone takes about 5 requests, and each threat intelligence service takes up to 15. With more zones, use the Workers Paid plan.
 - **Rule counts can be partial on busy Free zones.** Cloudflare has no ready-made counts of rules for Free zones, so the Worker reads their newest events one at a time, up to `MAX_EVENTS` shared between them. The report says when it ran out. Every other figure is complete. On Workers Paid you can raise `MAX_EVENTS` to `100000`.
 - **Blocks are recognised when they cover every zone**, through an **IP Access Rule** for the whole account or one on each zone. An address blocked on only some zones, or in another way such as a custom rule, can still be suggested.
 - **Exposed files are a prompt to check, not proof.** The report looks for paths that attackers commonly try, such as `/.env`, where a site answered with something other than a web page.

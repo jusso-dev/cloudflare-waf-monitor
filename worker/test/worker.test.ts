@@ -57,6 +57,7 @@ let intel: Record<string, (request: { url: URL; init: RequestInit }) => Response
 let refuse: RegExp | null;
 let blocks: Json[];
 let zoneBlocks: Record<string, Json[]>;
+let zoneRules: Record<string, Json[]>;
 let deletedNames: string[];
 let calls: { url: string; query?: string; variables?: Json; body?: Json }[];
 let send: ReturnType<typeof vi.fn>;
@@ -87,6 +88,7 @@ beforeEach(() => {
 	insights = [];
 	blocks = [];
 	zoneBlocks = {};
+	zoneRules = {};
 	deletedNames = [];
 	// By default every DNS name still has a record.
 	intel = {
@@ -114,6 +116,12 @@ beforeEach(() => {
 		if (url.pathname.endsWith("/access_rules/rules")) {
 			const [scope, id] = url.pathname.split("/").slice(3);
 			return Response.json({ result: scope === "zones" ? (zoneBlocks[id!] ?? []) : blocks, result_info: { total_pages: 1 } });
+		}
+		if (url.pathname.includes("/rulesets")) {
+			const [zone, , ruleset] = url.pathname.split("/").slice(4);
+			if (ruleset) return Response.json({ result: { rules: zoneRules[decodeURIComponent(ruleset)] } });
+			const own = Object.keys(zoneRules).filter((key) => key.startsWith(`${zone} `)).map((key) => ({ id: encodeURIComponent(key), kind: "zone", phase: key.split(" ")[1] }));
+			return Response.json({ result: [...own, { id: "cf", kind: "managed", phase: "http_request_firewall_managed" }, { id: "other", kind: "zone", phase: "http_config_settings" }] });
 		}
 		if (url.pathname.endsWith("/insights")) return Response.json({ result: { issues: page === 1 ? insights : [], count: insights.length } });
 
@@ -278,7 +286,7 @@ describe("needs attention", () => {
 });
 
 describe("things you have already dealt with", () => {
-	const block = (value: string, target = "ip", more: Json = {}) => ({ configuration: { target, value }, paused: false, created_on: "2026-12-24T03:00:00Z", ...more });
+	const block = (value: string, target = "ip", more: Json = {}) => ({ id: value, mode: "block", configuration: { target, value }, paused: false, created_on: "2026-12-24T03:00:00Z", ...more });
 
 	it("does not suggest blocking an address or range that is already blocked", async () => {
 		intel["api.abuseipdb.com"] = abuse(100);
@@ -295,6 +303,7 @@ describe("things you have already dealt with", () => {
 		expect(attention((await report()).text)).toContain(ATTACKER);
 		blocks = [block(ATTACKER)];
 		refuse = /access_rules/;
+		zoneBlocks = {};
 		const { text } = await report();
 		expect(attention(text)).toContain(ATTACKER);
 		expect(text).toContain("Your list of blocked addresses could not be read:");
@@ -445,10 +454,103 @@ describe("when something cannot be read", () => {
 	});
 });
 
+describe("saved firewall changes", () => {
+	type Row = Record<"at" | "zone" | "kind" | "change" | "name" | "before" | "after", string>;
+	const DAY = 86_400_000;
+	const ipRule = (id: string, value: string, more: Json = {}) => ({ id, mode: "block", configuration: { target: "ip", value }, notes: "why", paused: false, created_on: "2026-12-24T03:00:00Z", scope: { type: "user" }, ...more });
+	const custom = (id: string, more: Json = {}) => ({ id, ref: id, description: "Block scanners", action: "block", enabled: true, expression: "ip.src eq 1.1.1.1", last_updated: "2026-11-01T00:00:00Z", ...more });
+	const run = (day: number) => worker.scheduled({ scheduledTime: NOW.getTime() + day * DAY, cron: "", noRetry() {} } as ScheduledController, testEnv());
+	const changes = async () =>
+		(await env.HISTORY.prepare("SELECT * FROM firewall_changes ORDER BY rowid").all<Row>()).results.map(({ before, after, ...rest }) => ({
+			...rest, before: before && JSON.parse(before), after: after && JSON.parse(after),
+		}));
+	beforeEach(async () => {
+		for (const table of ["reports", "firewall_changes", "firewall_state"]) await env.HISTORY.exec(`DROP TABLE IF EXISTS ${table}`);
+		blocks = [ipRule("b1", ATTACKER)];
+		zoneRules = { "free http_request_firewall_custom": [custom("c1")] };
+	});
+
+	it("records what is there at the start, with the date each block was really made", async () => {
+		await run(0);
+		expect(await changes()).toEqual([
+			{ at: "2026-12-24T03:00:00.000Z", zone: "all zones", kind: "IP rule", change: "added", name: ATTACKER, before: null, after: { name: ATTACKER, action: "block", enabled: true, target: "ip", notes: "why" } },
+			{ at: "2026-11-01T00:00:00.000Z", zone: "free.example", kind: "Custom rule", change: "existing", name: "Block scanners", before: null, after: { name: "Block scanners", action: "block", enabled: true, expression: "ip.src eq 1.1.1.1" } },
+		]);
+	});
+
+	it("records additions, edits and removals, and nothing when nothing changed", async () => {
+		await run(0);
+		await run(1);
+		expect(await changes()).toHaveLength(2);
+
+		blocks = [ipRule("b2", "198.51.100.99", { created_on: "2026-12-26T01:00:00Z" })];
+		zoneRules["free http_request_firewall_custom"] = [custom("c1", { enabled: false, last_updated: "2026-12-26T02:00:00Z" }), custom("c2", { description: "New rule", last_updated: "2026-12-26T03:00:00Z" })];
+		await run(2);
+		const found = (await changes()).slice(2);
+		expect(found.map(({ at, change, name }) => [at, change, name])).toEqual([
+			["2026-12-26T01:00:00.000Z", "added", "198.51.100.99"],
+			["2026-12-26T02:00:00.000Z", "changed", "Block scanners"],
+			["2026-12-26T03:00:00.000Z", "added", "New rule"],
+			["2026-12-26T20:55:00.000Z", "removed", ATTACKER],
+		]);
+		expect([found[1]!.before.enabled, found[1]!.after.enabled]).toEqual([true, false]);
+		expect(found[3]!.before.name).toBe(ATTACKER);
+	});
+
+	it("does not mistake something it could not read for a removal", async () => {
+		await run(0);
+		refuse = /access_rules|rulesets/;
+		await run(1);
+		refuse = null;
+		await run(2);
+		expect(await changes()).toHaveLength(2);
+		// A rule deleted while it could not be read is still noticed afterwards.
+		refuse = /access_rules/;
+		blocks = [];
+		await run(3);
+		expect(await changes()).toHaveLength(2);
+		refuse = null;
+		await run(4);
+		expect((await changes()).at(-1)).toMatchObject({ change: "removed", name: ATTACKER });
+	});
+
+	it("treats rules it can see for the first time as already there, not as new", async () => {
+		refuse = /rulesets/;
+		await run(0);
+		expect((await changes()).map(({ kind }) => kind)).toEqual(["IP rule"]);
+		refuse = null;
+		await run(1);
+		expect((await changes()).at(-1)).toMatchObject({ kind: "Custom rule", change: "existing" });
+	});
+
+	it("records blocks on single zones once, without repeating the account's rules", async () => {
+		zoneBlocks = { free: [ipRule("b1", ATTACKER), ipRule("z1", "198.51.100.50", { scope: { type: "zone" } })] };
+		await run(0);
+		expect((await changes()).filter(({ kind }) => kind === "IP rule").map(({ zone, name }) => [zone, name])).toEqual([
+			["all zones", ATTACKER],
+			["free.example", "198.51.100.50"],
+		]);
+	});
+
+	it("does not record anything for reports viewed by hand", async () => {
+		await run(0);
+		blocks = [];
+		await request("/");
+		expect(await changes()).toHaveLength(2);
+	});
+
+	it("names the missing permission once, not once for each kind of rule", async () => {
+		refuse = /rulesets/;
+		const { text } = await report();
+		expect(text.match(/Firewall rules could not be read/g)).toHaveLength(1);
+		expect(text).toContain("the API token does not have Zone WAF: Read (shop.example, free.example)");
+	});
+});
+
 describe("saved results", () => {
 	const saved = async () => (await env.HISTORY.prepare("SELECT * FROM reports ORDER BY period_end").all<Record<string, string | number>>()).results;
 	beforeEach(async () => {
-		await env.HISTORY.exec("DROP TABLE IF EXISTS reports");
+		for (const table of ["reports", "firewall_changes", "firewall_state"]) await env.HISTORY.exec(`DROP TABLE IF EXISTS ${table}`);
 	});
 
 	it("keeps a scheduled report's totals and details", async () => {
@@ -502,14 +604,16 @@ describe("saved results", () => {
 	});
 
 	it("can be added up with the queries in the README", async () => {
+		blocks = [{ id: "b1", mode: "block", configuration: { target: "ip", value: ATTACKER }, notes: "why", created_on: "2026-12-24T03:00:00Z" }];
 		await report();
 		await worker.scheduled({ scheduledTime: NOW.getTime() + 86_400_000, cron: "", noRetry() {} } as ScheduledController, testEnv());
 		const queries = [...README.matchAll(/```sql\n([\s\S]*?)```/g)].map(([, sql]) => sql!);
-		expect(queries).toHaveLength(3);
-		const [months, sites, attackers] = await Promise.all(queries.map(async (sql) => (await env.HISTORY.prepare(sql).all()).results));
+		expect(queries).toHaveLength(4);
+		const [months, sites, attackers, firewall] = await Promise.all(queries.map(async (sql) => (await env.HISTORY.prepare(sql).all()).results));
 		expect(months).toEqual([{ month: "2026-12", days: 2, requests: 18660, permitted: 16200, blocked: 2400 }]);
 		expect(sites![0]).toMatchObject({ site: "shop.example", requests: 18460, blocked: 2400 });
 		expect(attackers![0]).toMatchObject({ address: ATTACKER, days: 2, blocked: 1800, let_in: 200 });
+		expect(firewall).toEqual([{ at: "2026-12-24T03:00:00.000Z", zone: "all zones", kind: "IP rule", change: "added", name: ATTACKER, notes: "why" }]);
 	});
 });
 

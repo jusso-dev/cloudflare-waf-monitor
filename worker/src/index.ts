@@ -1,5 +1,5 @@
 import { addressMatcher } from "./addresses.ts";
-import { saveReport } from "./history.ts";
+import { saveFirewallChanges, saveReport } from "./history.ts";
 import { escape, type Message, renderFailure, renderReport } from "./render.ts";
 import { buildReport } from "./report.ts";
 
@@ -64,9 +64,12 @@ async function createReport(env: Env, now: Date, { save = false } = {}): Promise
 	);
 	if (save) {
 		// A database problem should not cost anyone their report.
-		await saveReport(env.HISTORY, report).catch((error: unknown) => {
+		try {
+			await saveReport(env.HISTORY, report);
+			await saveFirewallChanges(env.HISTORY, report);
+		} catch (error) {
 			report.problems.push(`These results could not be saved for later: ${error instanceof Error ? error.message : String(error)}`);
-		});
+		}
 	}
 	for (const problem of report.problems) logError("check failed", problem);
 	return renderReport(report, env.TIME_ZONE, env.REPORT_NAME);

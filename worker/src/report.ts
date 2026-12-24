@@ -3,7 +3,6 @@
 import { addressMatcher } from "./addresses.ts";
 import {
 	type AddressCount,
-	type Block,
 	type Count,
 	getPermittedFrom,
 	getRules,
@@ -12,7 +11,6 @@ import {
 	inBatches,
 	type Insight,
 	isFree,
-	listBlocks,
 	listInsights,
 	listZones,
 	MissingPermission,
@@ -23,6 +21,7 @@ import {
 	type Zone,
 } from "./cloudflare.ts";
 import { isDeleted } from "./dns.ts";
+import { type Block, type FirewallRule, readFirewall } from "./firewall.ts";
 import { type Intel, type IntelSettings, lookUp } from "./intel.ts";
 import { describeInsight, isSecurityFinding, severityRank } from "./insights.ts";
 
@@ -120,6 +119,8 @@ export interface Report {
 	rulesPartial: boolean;
 	permitted: { hosts: Count[]; addresses: (AddressCount & { own: boolean })[]; countries: Count[] };
 	stopped: { hosts: Count[]; countries: Count[] };
+	/** The firewall's rules now, and which zones and kinds of rule could be read. */
+	firewall: { rules: FirewallRule[]; scopes: string[] };
 }
 
 export async function buildReport(settings: ReportSettings, now: Date): Promise<Report> {
@@ -135,15 +136,24 @@ export async function buildReport(settings: ReportSettings, now: Date): Promise<
 	const accounts = [...new Set(zones.map((zone) => zone.account.id))];
 	const eventLimit = Math.max(1, Math.floor(settings.maxEvents / Math.max(1, zones.filter(isFree).length)));
 
-	const [traffic, rules, sslModes, insights, blocks] = await Promise.all([
+	const problems = new Problems();
+	const [traffic, rules, sslModes, insights, firewalls] = await Promise.all([
 		Promise.allSettled(batches.map((batch) => getTraffic(token, batch, period, before))),
 		Promise.allSettled(zones.map((zone) => getRules(token, zone, period, eventLimit))),
 		Promise.allSettled(zones.map((zone) => getSslMode(token, zone))),
 		Promise.allSettled(accounts.map((account) => listInsights(token, account))),
-		Promise.allSettled(accounts.map((account) => findBlocks(token, account, zones.filter((zone) => zone.account.id === account)))),
+		Promise.all(
+			accounts.map((account) =>
+				readFirewall(
+					token,
+					account,
+					zones.filter((zone) => zone.account.id === account),
+					(what, reason, zone) => problems.add(what, reason, zone),
+				),
+			),
+		),
 	]);
 
-	const problems = new Problems();
 	const byZone = new Map<string, Traffic>();
 	traffic.forEach((result, index) => {
 		if (result.status === "fulfilled") for (const [id, value] of result.value) byZone.set(id, value);
@@ -157,7 +167,7 @@ export async function buildReport(settings: ReportSettings, now: Date): Promise<
 
 	const blocked = combine((t) => t.blockedAddresses).filter(({ key }) => !settings.isOwn(key));
 	const visitors = combine((t) => t.permitted.addresses);
-	const alreadyBlocked = settled(blocks, (reason) => problems.add("Your list of blocked addresses", reason)).flatMap(({ value }) => value);
+	const alreadyBlocked = firewalls.flatMap(({ blocks }) => blocks);
 	const { attackers, services } = await investigate(settings, batches, period, blocked, visitors, alreadyBlocked, problems);
 
 	const statusClasses = new Map<number, number>();
@@ -222,6 +232,10 @@ export async function buildReport(settings: ReportSettings, now: Date): Promise<
 		stopped: {
 			hosts: combine((t) => t.stopped.hosts).slice(0, 8),
 			countries: combine((t) => t.stopped.countries).slice(0, 6),
+		},
+		firewall: {
+			rules: firewalls.flatMap(({ rules }) => rules),
+			scopes: firewalls.flatMap(({ scopes }) => scopes),
 		},
 	};
 }
@@ -356,24 +370,6 @@ function findFailingSites(errors: Traffic["errors"], hosts: Count[]): FailingSit
 	return [...sites.values()]
 		.filter(({ count, share }) => count >= MIN_SERVER_ERRORS && share >= MIN_ERROR_SHARE)
 		.sort((a, b) => b.share - a.share || b.count - a.count);
-}
-
-/** Addresses blocked on every zone, either by one rule for the account or by a rule on each zone. */
-async function findBlocks(token: string, account: string, zones: Zone[]): Promise<Block[]> {
-	try {
-		return await listBlocks(token, `accounts/${account}`, "Account Firewall Access Rules: Read");
-	} catch (error) {
-		if (!(error instanceof MissingPermission)) throw error;
-	}
-	// Some logins can manage zones but not the account.
-	const permission = "Account Firewall Access Rules: Read, or Firewall Services: Read on every zone";
-	const [first = [], ...others] = await Promise.all(zones.map((zone) => listBlocks(token, `zones/${zone.id}`, permission)));
-	return first.flatMap((block) => {
-		const same = others.map((blocks) => blocks.find(({ value }) => value === block.value));
-		// Blocked on only some zones means it can still get in elsewhere.
-		if (!same.every((other) => other !== undefined)) return [];
-		return [{ value: block.value, since: new Date(Math.max(...[block, ...same].map(({ since }) => since.getTime()))) }];
-	});
 }
 
 /** Drops warnings about DNS records that have since been deleted. */

@@ -141,28 +141,54 @@ export async function listInsights(token: string, accountId: string): Promise<In
 	}
 }
 
-export interface Block {
-	/** An address or a range. */
-	value: string;
-	since: Date;
+export interface IpRule {
+	id: string;
+	mode: string;
+	configuration: { target: string; value: string };
+	notes?: string;
+	paused?: boolean;
+	scope?: { type: string };
+	created_on: string;
+	modified_on?: string;
 }
 
-/** Addresses and ranges blocked under IP Access Rules. The scope is "accounts/ID" or "zones/ID". */
-export async function listBlocks(token: string, scope: string, permission: string): Promise<Block[]> {
-	interface Rule { configuration: { target: string; value: string }; paused?: boolean; created_on: string }
-	const blocks: Block[] = [];
+/** Rules under IP Access Rules. The scope is "accounts/ID" or "zones/ID". */
+export async function listIpRules(token: string, scope: string, permission: string): Promise<IpRule[]> {
+	const rules: IpRule[] = [];
 	for (let page = 1; ; page++) {
-		const body = await get<{ result: Rule[]; result_info?: { total_pages?: number } }>(
+		const body = await get<{ result: IpRule[]; result_info?: { total_pages?: number } }>(
 			token,
-			`${scope}/firewall/access_rules/rules?mode=block&per_page=1000&page=${page}`,
+			`${scope}/firewall/access_rules/rules?per_page=1000&page=${page}`,
 			permission,
 		);
-		for (const { configuration, paused, created_on } of body.result) {
-			// Rules can also cover countries and networks, which are not addresses.
-			if (!paused && configuration.target.startsWith("ip")) blocks.push({ value: configuration.value, since: new Date(created_on) });
-		}
-		if (page >= (body.result_info?.total_pages ?? 1)) return blocks;
+		rules.push(...body.result);
+		if (page >= (body.result_info?.total_pages ?? 1)) return rules;
 	}
+}
+
+export interface ZoneRule {
+	id: string;
+	ref?: string;
+	description?: string;
+	action: string;
+	enabled?: boolean;
+	expression?: string;
+	ratelimit?: unknown;
+	action_parameters?: unknown;
+	last_updated: string;
+}
+
+/** A zone's own rules, by phase. Phases without any are left out. */
+export async function getZoneRules(token: string, zoneId: string, phases: string[]): Promise<Map<string, ZoneRule[]>> {
+	const permission = "Zone WAF: Read";
+	interface Ruleset { id: string; kind: string; phase: string }
+	const { result } = await get<{ result: Ruleset[] }>(token, `zones/${zoneId}/rulesets`, permission);
+	// The list also has Cloudflare's own rulesets, which are the same for everyone.
+	const own = result.filter(({ kind, phase }) => kind === "zone" && phases.includes(phase));
+	const rules = await Promise.all(
+		own.map(({ id }) => get<{ result: { rules?: ZoneRule[] } }>(token, `zones/${zoneId}/rulesets/${id}`, permission)),
+	);
+	return new Map(own.map(({ phase }, index) => [phase, rules[index]!.result.rules ?? []]));
 }
 
 // --- GraphQL ---------------------------------------------------------------
